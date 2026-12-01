@@ -1,4 +1,4 @@
-import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import { createRemoteJWKSet, decodeProtectedHeader, jwtVerify, type JWTPayload } from "jose";
 import type { MiddlewareHandler } from "hono";
 import { getEnv } from "../env.js";
 import type { Query } from "./db.js";
@@ -12,17 +12,24 @@ export interface AdminClaims extends JWTPayload {
 
 let jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
 
-/** Verifies a Supabase access token (HS256 secret, or the project's JWKS) and returns its claims. */
+/**
+ * Verifies a Supabase access token and returns its claims. Supabase projects sign logins in one of two ways, and both work here:
+ *  - HS256 with the project's "JWT secret" (legacy): checked with SUPABASE_JWT_SECRET;
+ *  - asymmetric signing keys (ES256 / RS256, the default of new projects): checked against the project's public JWKS.
+ * The token's own header says which one it is, so the secret may be left empty on projects that use signing keys.
+ */
 export async function verifyToken(token: string): Promise<AdminClaims> {
   const env = getEnv();
   try {
-    if (env.SUPABASE_JWT_SECRET) {
+    const alg = decodeProtectedHeader(token).alg;
+    if (alg === "HS256") {
+      if (!env.SUPABASE_JWT_SECRET) throw new ApiError(503, "service_unavailable", "SUPABASE_JWT_SECRET is not set (this project signs logins with the legacy HS256 secret)");
       const { payload } = await jwtVerify(token, new TextEncoder().encode(env.SUPABASE_JWT_SECRET), { algorithms: ["HS256"] });
       return payload as AdminClaims;
     }
     if (!env.SUPABASE_URL) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
     jwks ??= createRemoteJWKSet(new URL(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/.well-known/jwks.json`));
-    const { payload } = await jwtVerify(token, jwks);
+    const { payload } = await jwtVerify(token, jwks, { algorithms: ["ES256", "RS256"] });
     return payload as AdminClaims;
   } catch (e) {
     if (e instanceof ApiError) throw e;
