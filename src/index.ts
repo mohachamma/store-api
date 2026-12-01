@@ -1,3 +1,9 @@
-// Entry point on Vercel (zero-config Hono): the platform runs this default export as the API.
-// Locally use `npm run dev` (scripts/dev-server.ts) or `npm run dev:local` (everything in memory).
-export { app as default } from "./app.js";
+// Vercel entry point. Vercel looks for a file that imports "hono" and default-exports the app,
+// so the import below must stay (it is also what types the export).
+import type { Hono } from "hono";
+import { app } from "./app.js";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const server: Hono<any, any, any> = app;
+
+export default server;
