@@ -1,7 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { randomUUID } from "node:crypto";
 import type { Db } from "../lib/db.js";
-import { getSetting, DEFAULT_SALE, DEFAULT_STRIP } from "../lib/catalog.js";
+import { getBrand, getSetting, DEFAULT_SALE, DEFAULT_STRIP } from "../lib/catalog.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { full, I18nSchema, OptionalI18nSchema, toJson } from "../lib/i18n.js";
 import { extensionFor, sniffImageType } from "../lib/image-sniff.js";
@@ -255,6 +255,32 @@ adminRoutes.openapi(
   createRoute({ method: "put", path: "/admin/site", tags: ["Admin"], security, summary: "Change the announcement bar text (all empty hides it)", request: { body: body(SiteContent) }, responses: { 200: json(Ok, "Saved"), ...errors } }),
   async (c) => {
     await upsertSetting(c.get("db"), "announcement", JSON.parse(toJson(c.req.valid("json").announcement) ?? "{}"));
+    return c.json({ ok: true as const }, 200);
+  },
+);
+
+const BrandSettings = z
+  .object({
+    /** Name shown in the header, footer and browser tab. */
+    name: z.string().trim().min(1).max(40),
+    /** Logo image (upload it with POST /admin/uploads first); null = show the name as text. */
+    logoUrl: z.union([z.string().max(600), z.null()]),
+    /** Square app icon for the browser tab and the phone's home screen (upload it first); null = the default icon. */
+    iconUrl: z.union([z.string().max(600), z.null()]).default(null),
+  })
+  .openapi("BrandSettings");
+adminRoutes.openapi(
+  createRoute({ method: "get", path: "/admin/brand", tags: ["Admin"], security, summary: "The store's name and logo", responses: { 200: json(BrandSettings, "OK"), ...errors } }),
+  async (c) => {
+    const b = await getBrand(c.get("db"));
+    return c.json({ name: b.name, logoUrl: b.logoUrl, iconUrl: b.iconUrl }, 200);
+  },
+);
+adminRoutes.openapi(
+  createRoute({ method: "put", path: "/admin/brand", tags: ["Admin"], security, summary: "Change the store's name and logo (shown on the storefront)", request: { body: body(BrandSettings) }, responses: { 200: json(Ok, "Saved"), ...errors } }),
+  async (c) => {
+    const b = c.req.valid("json");
+    await upsertSetting(c.get("db"), "brand", { name: b.name, logo_path: toStoredPath(b.logoUrl), icon_path: toStoredPath(b.iconUrl) });
     return c.json({ ok: true as const }, 200);
   },
 );
