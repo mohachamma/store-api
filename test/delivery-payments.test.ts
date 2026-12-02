@@ -70,6 +70,31 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(() => pg.close());
 
+describe("the owner's own delivery companies", () => {
+  it("adds companies by name, keeps their tracking links, and a removed company takes its link away", async () => {
+    const add = await admin("PUT", "/admin/delivery", { customCompanies: ["ZR Express", "Maystro"], trackingUrls: { "zr express": "https://zr.example/t?c={tracking}" } });
+    expect(add.status).toBe(200);
+    expect(add.body.customCompanies).toEqual([{ id: "zr express", name: "ZR Express" }, { id: "maystro", name: "Maystro" }]);
+    expect(add.body.trackingUrls["zr express"]).toBe("https://zr.example/t?c={tracking}");
+
+    const o = await place();
+    const done = await admin("POST", `/admin/orders/${await orderId(o.body.orderNumber)}/confirm`, { company: "ZR Express", trackingNumber: "ZR-9" });
+    expect(done.status).toBe(200);
+    expect(done.body.carrierTrackingUrl).toBe("https://zr.example/t?c=ZR-9");
+
+    const removed = await admin("PUT", "/admin/delivery", { customCompanies: ["Maystro"] });
+    expect(removed.body.customCompanies).toEqual([{ id: "maystro", name: "Maystro" }]);
+    expect(removed.body.trackingUrls["zr express"]).toBeUndefined();
+  });
+
+  it("refuses duplicates and names that clash with the built-in ones", async () => {
+    expect((await admin("PUT", "/admin/delivery", { customCompanies: ["Zr", "zr"] })).status).toBe(422);
+    expect((await admin("PUT", "/admin/delivery", { customCompanies: ["Manual"] })).status).toBe(422);
+    expect((await admin("PUT", "/admin/delivery", { customCompanies: ["FakeCo"] })).status).toBe(422);
+    expect((await admin("PUT", "/admin/delivery", { customCompanies: [] })).status).toBe(200);
+  });
+});
+
 describe("delivery company chosen from the dashboard", () => {
   it("starts on manual and lists what the server can use", async () => {
     const r = await admin("GET", "/admin/delivery");

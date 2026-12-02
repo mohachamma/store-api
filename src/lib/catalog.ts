@@ -58,6 +58,13 @@ export async function getSetting(db: Db, key: string): Promise<Record<string, un
   return rows[0]?.value ?? null;
 }
 
+/** The store's own name and logo (edited in the dashboard). */
+export const DEFAULT_BRAND_NAME = "Store";
+export async function getBrand(db: Db): Promise<{ name: string; logoUrl: string | null }> {
+  const v = (await getSetting(db, "brand")) as { name?: string; logo_path?: string | null } | null;
+  return { name: v?.name?.trim() || DEFAULT_BRAND_NAME, logoUrl: imageUrl(v?.logo_path) };
+}
+
 export const DEFAULT_STRIP = {
   enabled: true,
   animated: true,

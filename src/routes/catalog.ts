@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
-import { getBrands, getBrandsStrip, getCategoryCards, getLooks, getNewsletter, getOffers, getWhyUs, getSale, getSetting, groupRows, SIZE_RANK, SUMMARY_SQL, toSummary, type SummaryRow } from "../lib/catalog.js";
+import { getBrand, getBrands, getBrandsStrip, getCategoryCards, getLooks, getNewsletter, getOffers, getWhyUs, getSale, getSetting, groupRows, SIZE_RANK, SUMMARY_SQL, toSummary, type SummaryRow } from "../lib/catalog.js";
 import { swatchHex } from "../lib/colors.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LocaleQuery, pick, pickOrNull } from "../lib/i18n.js";
@@ -121,7 +121,13 @@ const SaleSchema = z
   .object({ enabled: z.boolean(), title: z.string(), subtitle: z.string().nullable(), products: z.array(ProductSummarySchema) })
   .openapi("Sale");
 
-const SiteSchema = z.object({ announcement: z.string().nullable() }).openapi("Site");
+const SiteSchema = z
+  .object({
+    announcement: z.string().nullable(),
+    /** The store's own name and logo (edited in the dashboard); logoUrl is null until a logo is uploaded. */
+    brand: z.object({ name: z.string(), logoUrl: z.string().nullable() }),
+  })
+  .openapi("Site");
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
 const notFound = { 404: json(ErrorSchema, "Not found") };
@@ -142,8 +148,9 @@ catalogRoutes.openapi(
   createRoute({ method: "get", path: "/catalog/site", tags: ["Catalog"], summary: "Site-wide texts (announcement bar)", request: { query: Q }, responses: { 200: json(SiteSchema, "OK") } }),
   async (c) => {
     const { locale } = c.req.valid("query");
-    const a = await getSetting(c.get("db"), "announcement");
-    return c.json({ announcement: pickOrNull(a, locale) }, 200);
+    const db = c.get("db");
+    const [a, brand] = await Promise.all([getSetting(db, "announcement"), getBrand(db)]);
+    return c.json({ announcement: pickOrNull(a, locale), brand }, 200);
   },
 );
 
