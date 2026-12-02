@@ -125,7 +125,7 @@ const SiteSchema = z
   .object({
     announcement: z.string().nullable(),
     /** The store's own name and logo (edited in the dashboard); logoUrl is null until a logo is uploaded. */
-    brand: z.object({ name: z.string(), logoUrl: z.string().nullable() }),
+    brand: z.object({ name: z.string(), logoUrl: z.string().nullable(), iconUrl: z.string().nullable().openapi({ description: "Square app icon (browser tab and phone home screen); null until uploaded" }) }),
   })
   .openapi("Site");
 

@@ -42,17 +42,17 @@ afterAll(() => pg.close());
 describe("store name and logo", () => {
   it("starts with a default name, and what the owner saves is what the storefront gets", async () => {
     const site = async () => (await call("GET", "/catalog/site", { token: null })).body;
-    expect((await site()).brand).toEqual({ name: "Store", logoUrl: null });
-    expect((await call("GET", "/admin/brand")).body).toEqual({ name: "Store", logoUrl: null });
+    expect((await site()).brand).toEqual({ name: "Store", logoUrl: null, iconUrl: null });
+    expect((await call("GET", "/admin/brand")).body).toEqual({ name: "Store", logoUrl: null, iconUrl: null });
 
-    const saved = await call("PUT", "/admin/brand", { json: { name: "  Elbess  ", logoUrl: "https://img.example.com/uploads/2026/12/logo.png" } });
+    const saved = await call("PUT", "/admin/brand", { json: { name: "  Elbess  ", logoUrl: "https://img.example.com/uploads/2026/12/logo.png", iconUrl: "https://img.example.com/uploads/2026/12/icon.png" } });
     expect(saved.status).toBe(200);
-    expect((await site()).brand).toEqual({ name: "Elbess", logoUrl: "https://img.example.com/uploads/2026/12/logo.png" });
+    expect((await site()).brand).toEqual({ name: "Elbess", logoUrl: "https://img.example.com/uploads/2026/12/logo.png", iconUrl: "https://img.example.com/uploads/2026/12/icon.png" });
     expect((await call("GET", "/admin/brand")).body.name).toBe("Elbess");
 
     expect((await call("PUT", "/admin/brand", { json: { name: "", logoUrl: null } })).status).toBe(422);
     await call("PUT", "/admin/brand", { json: { name: "Elbess", logoUrl: null } });
-    expect((await site()).brand).toEqual({ name: "Elbess", logoUrl: null });
+    expect((await site()).brand).toEqual({ name: "Elbess", logoUrl: null, iconUrl: null });
   });
 });
 
