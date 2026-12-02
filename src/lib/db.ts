@@ -64,8 +64,8 @@ export function getDb(): Db {
   if (shared) return shared;
   const url = getEnv().DATABASE_URL;
   if (!url) throw new ApiError(503, "service_unavailable", "Database is not configured");
-  // Serverless: many instances share the pooler, so each keeps a single connection (a burst of requests queues on it instead of opening several at the same moment).
-  const open = () => postgres(url, { prepare: false, max: 1, idle_timeout: 20, max_lifetime: 600, connect_timeout: 10 });
+  // Serverless: many instances share the pooler, so each keeps at most two connections. `max_pipeline: 1` = one query in flight per connection: the driver otherwise pipelines several unnamed statements on one connection, and through the transaction pooler the answers of different queries got mixed up (wrong column lists, `serializers[i] is not a function`, queries that never answered).
+  const open = () => postgres(url, { prepare: false, max: 2, max_pipeline: 1, idle_timeout: 20, max_lifetime: 600, connect_timeout: 10 });
   let sql = open();
   // Many calls can time out together; the pool is replaced once, and the old one is given time to finish what it is doing.
   // The first connection after a quiet period can take several seconds (the pooler wakes up); only a pool that has already answered is held to the short limit.
