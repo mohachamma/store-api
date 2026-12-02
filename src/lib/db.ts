@@ -64,13 +64,15 @@ export function getDb(): Db {
   if (shared) return shared;
   const url = getEnv().DATABASE_URL;
   if (!url) throw new ApiError(503, "service_unavailable", "Database is not configured");
-  // Serverless: many short-lived instances share the pooler's small number of server connections, so each instance keeps a single connection (a burst of requests queues on it instead of opening more connections at the same moment) and
-  // lets go of them quickly (a frozen instance must not sit on a slot).
-  const open = () => postgres(url, { prepare: false, max: 1, idle_timeout: 3, max_lifetime: 120, connect_timeout: 10 });
+  // Serverless: many instances share the pooler, so each keeps a single connection (a burst of requests queues on it instead of opening several at the same moment).
+  const open = () => postgres(url, { prepare: false, max: 1, idle_timeout: 20, max_lifetime: 600, connect_timeout: 10 });
   let sql = open();
   // Many calls can time out together; the pool is replaced once, and the old one is given time to finish what it is doing.
+  // The first connection after a quiet period can take several seconds (the pooler wakes up); only a pool that has already answered is held to the short limit.
+  let warm = false;
   const reset = (failed: ReturnType<typeof open>) => {
     if (sql !== failed) return;
+    warm = false;
     sql = open();
     void failed.end({ timeout: 10 }).catch(() => undefined);
   };
@@ -79,12 +81,14 @@ export function getDb(): Db {
     query: async <T>(text: string, params: unknown[] = []) => {
       const read = isRead(text);
       const pool = sql; // the pool this call starts on (a retry runs on the replacement)
-      return (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: read ? 5000 : 8000, retry: read, onTimeout: () => reset(pool) })) as unknown as T[];
+      const rows = (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: warm ? (read ? 5000 : 8000) : 15000, retry: read, onTimeout: () => reset(pool) })) as unknown as T[];
+      if (sql === pool) warm = true;
+      return rows;
     },
     tx: (fn) =>
       guarded(
         () => sql.begin(async (t) => fn({ query: async <T>(text: string, params: unknown[] = []) => (await t.unsafe(jsonbSafe(text), params as never[])) as unknown as T[] })),
-        { ms: 8000, retry: false, onTimeout: () => reset(sql) },
+        { ms: warm ? 8000 : 15000, retry: false, onTimeout: () => reset(sql) },
       ) as never,
   };
   return shared;
