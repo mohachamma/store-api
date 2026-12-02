@@ -132,7 +132,7 @@ export const catalogRoutes = new OpenAPIHono<AppEnv>();
 // Public data: let the CDN cache it briefly.
 catalogRoutes.use("*", async (c, next) => {
   await next();
-  if (c.req.method === "GET" && c.res.status === 200) c.header("Cache-Control", "public, s-maxage=30, stale-while-revalidate=300");
+  if (c.req.method === "GET" && c.res.status === 200) c.header("Cache-Control", "public, s-maxage=5");
 });
 
 // ---------------------------------------------------------------------------

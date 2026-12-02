@@ -68,21 +68,23 @@ export function getDb(): Db {
   // lets go of them quickly (a frozen instance must not sit on a slot).
   const open = () => postgres(url, { prepare: false, max: 2, idle_timeout: 3, max_lifetime: 120, connect_timeout: 10 });
   let sql = open();
-  const reset = () => {
-    const old = sql;
+  // Many calls can time out together; the pool is replaced once, and the old one is given time to finish what it is doing.
+  const reset = (failed: ReturnType<typeof open>) => {
+    if (sql !== failed) return;
     sql = open();
-    void old.end({ timeout: 1 }).catch(() => undefined);
+    void failed.end({ timeout: 10 }).catch(() => undefined);
   };
   const isRead = (text: string) => /^\s*(select|with)\b/i.test(text);
   shared = {
     query: async <T>(text: string, params: unknown[] = []) => {
       const read = isRead(text);
-      return (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: read ? 3000 : 8000, retry: read, onTimeout: reset })) as unknown as T[];
+      const pool = sql; // the pool this call starts on (a retry runs on the replacement)
+      return (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: read ? 3000 : 8000, retry: read, onTimeout: () => reset(pool) })) as unknown as T[];
     },
     tx: (fn) =>
       guarded(
         () => sql.begin(async (t) => fn({ query: async <T>(text: string, params: unknown[] = []) => (await t.unsafe(jsonbSafe(text), params as never[])) as unknown as T[] })),
-        { ms: 8000, retry: false, onTimeout: reset },
+        { ms: 8000, retry: false, onTimeout: () => reset(sql) },
       ) as never,
   };
   return shared;
