@@ -64,9 +64,9 @@ export function getDb(): Db {
   if (shared) return shared;
   const url = getEnv().DATABASE_URL;
   if (!url) throw new ApiError(503, "service_unavailable", "Database is not configured");
-  // Serverless: many short-lived instances share the pooler's small number of server connections, so each instance keeps very few and
+  // Serverless: many short-lived instances share the pooler's small number of server connections, so each instance keeps a single connection (a burst of requests queues on it instead of opening more connections at the same moment) and
   // lets go of them quickly (a frozen instance must not sit on a slot).
-  const open = () => postgres(url, { prepare: false, max: 2, idle_timeout: 3, max_lifetime: 120, connect_timeout: 10 });
+  const open = () => postgres(url, { prepare: false, max: 1, idle_timeout: 3, max_lifetime: 120, connect_timeout: 10 });
   let sql = open();
   // Many calls can time out together; the pool is replaced once, and the old one is given time to finish what it is doing.
   const reset = (failed: ReturnType<typeof open>) => {
@@ -79,7 +79,7 @@ export function getDb(): Db {
     query: async <T>(text: string, params: unknown[] = []) => {
       const read = isRead(text);
       const pool = sql; // the pool this call starts on (a retry runs on the replacement)
-      return (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: read ? 3000 : 8000, retry: read, onTimeout: () => reset(pool) })) as unknown as T[];
+      return (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: read ? 5000 : 8000, retry: read, onTimeout: () => reset(pool) })) as unknown as T[];
     },
     tx: (fn) =>
       guarded(
