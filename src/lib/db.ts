@@ -23,16 +23,37 @@ export interface Db extends Query {
  */
 export const jsonbSafe = (text: string): string => text.replace(/(\$\d+)::jsonb/g, "$1::text::jsonb");
 
-/** A busy pooler must answer quickly with "try again", not keep the page hanging for minutes. */
-async function failFast<T>(work: PromiseLike<T>, ms = 8000): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ApiError(503, "service_unavailable", "The database is busy, please try again")), ms);
-  });
+/** Thrown when the pooler does not answer in time. */
+export class DbBusyError extends ApiError {
+  constructor() {
+    super(503, "service_unavailable", "The database is busy, please try again");
+  }
+}
+
+/**
+ * Runs one database call with a time limit. A serverless instance that was frozen and thawed can hold sockets the pooler has already closed:
+ * a query on such a socket never answers. So on a timeout the pool is thrown away (`onTimeout`) and, for reads only (safe to repeat),
+ * the call is tried once more on a fresh connection. A write is never repeated.
+ */
+export async function guarded<T>(attempt: () => PromiseLike<T>, opts: { ms: number; retry: boolean; onTimeout: () => void }): Promise<T> {
+  const once = async (): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new DbBusyError()), opts.ms);
+    });
+    try {
+      return await Promise.race([attempt(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   try {
-    return await Promise.race([work, timeout]);
-  } finally {
-    clearTimeout(timer);
+    return await once();
+  } catch (e) {
+    if (!(e instanceof DbBusyError)) throw e;
+    opts.onTimeout();
+    if (!opts.retry) throw e;
+    return once();
   }
 }
 
@@ -45,12 +66,23 @@ export function getDb(): Db {
   if (!url) throw new ApiError(503, "service_unavailable", "Database is not configured");
   // Serverless: many short-lived instances share the pooler's small number of server connections, so each instance keeps very few and
   // lets go of them quickly (a frozen instance must not sit on a slot).
-  const sql = postgres(url, { prepare: false, max: 2, idle_timeout: 3, max_lifetime: 120, connect_timeout: 10 });
+  const open = () => postgres(url, { prepare: false, max: 2, idle_timeout: 3, max_lifetime: 120, connect_timeout: 10 });
+  let sql = open();
+  const reset = () => {
+    const old = sql;
+    sql = open();
+    void old.end({ timeout: 1 }).catch(() => undefined);
+  };
+  const isRead = (text: string) => /^\s*(select|with)\b/i.test(text);
   shared = {
-    query: async <T>(text: string, params: unknown[] = []) => (await failFast(sql.unsafe(jsonbSafe(text), params as never[]))) as unknown as T[],
+    query: async <T>(text: string, params: unknown[] = []) => {
+      const read = isRead(text);
+      return (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: read ? 3000 : 8000, retry: read, onTimeout: reset })) as unknown as T[];
+    },
     tx: (fn) =>
-      failFast(
-        sql.begin(async (t) => fn({ query: async <T>(text: string, params: unknown[] = []) => (await t.unsafe(jsonbSafe(text), params as never[])) as unknown as T[] })),
+      guarded(
+        () => sql.begin(async (t) => fn({ query: async <T>(text: string, params: unknown[] = []) => (await t.unsafe(jsonbSafe(text), params as never[])) as unknown as T[] })),
+        { ms: 8000, retry: false, onTimeout: reset },
       ) as never,
   };
   return shared;
