@@ -5,6 +5,7 @@ import { getEnv } from "./env.js";
 import { lazyDb, type Db } from "./lib/db.js";
 import { errorBody, handleError } from "./lib/errors.js";
 import { perf } from "./lib/perf.js";
+import { refreshStorefront } from "./lib/storefront-refresh.js";
 import { supabaseAdmins, type AdminDirectory } from "./lib/admins.js";
 import { requireAdmin, requireUser } from "./lib/auth.js";
 import { buildProviders } from "./lib/delivery/index.js";
@@ -99,6 +100,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", meRoutes);
   // Everything under /admin needs a valid token with role "admin".
   app.use("/admin/*", requireAdmin);
+  app.use("/admin/*", refreshStorefront);
   app.route("/", adminRoutes);
   app.route("/", adminOrderRoutes);
   app.route("/", adminCatalogRoutes);

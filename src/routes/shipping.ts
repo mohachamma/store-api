@@ -23,7 +23,7 @@ export const shippingRoutes = new OpenAPIHono<AppEnv>();
 
 shippingRoutes.use("*", async (c, next) => {
   await next();
-  if (c.req.method === "GET" && c.res.status === 200) c.header("Cache-Control", "public, s-maxage=300, stale-while-revalidate=3600");
+  if (c.req.method === "GET" && c.res.status === 200) c.header("Cache-Control", "public, s-maxage=5");
 });
 
 shippingRoutes.openapi(
