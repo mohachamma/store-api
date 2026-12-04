@@ -246,15 +246,26 @@ adminRoutes.openapi(
 // ---------------------------------------------------------------------------
 // Site content: announcement bar, sale page
 // ---------------------------------------------------------------------------
-const SiteContent = z.object({ announcement: OptionalI18nSchema }).openapi("SiteContent");
+const SiteContent = z
+  .object({
+    announcement: OptionalI18nSchema,
+    /** Legal notice shown in the footer of every storefront page. Left out of a save = unchanged. */
+    disclaimer: OptionalI18nSchema.optional(),
+  })
+  .openapi("SiteContent");
 adminRoutes.openapi(
-  createRoute({ method: "get", path: "/admin/site", tags: ["Admin"], security, summary: "Announcement bar text", responses: { 200: json(SiteContent, "OK"), ...errors } }),
-  async (c) => c.json({ announcement: full(await getSetting(c.get("db"), "announcement")) }, 200),
+  createRoute({ method: "get", path: "/admin/site", tags: ["Admin"], security, summary: "Announcement bar text and the footer legal notice", responses: { 200: json(SiteContent, "OK"), ...errors } }),
+  async (c) => {
+    const db = c.get("db");
+    return c.json({ announcement: full(await getSetting(db, "announcement")), disclaimer: full(await getSetting(db, "disclaimer")) }, 200);
+  },
 );
 adminRoutes.openapi(
-  createRoute({ method: "put", path: "/admin/site", tags: ["Admin"], security, summary: "Change the announcement bar text (all empty hides it)", request: { body: body(SiteContent) }, responses: { 200: json(Ok, "Saved"), ...errors } }),
+  createRoute({ method: "put", path: "/admin/site", tags: ["Admin"], security, summary: "Change the announcement bar text (all empty hides it) and, when sent, the footer legal notice", request: { body: body(SiteContent) }, responses: { 200: json(Ok, "Saved"), ...errors } }),
   async (c) => {
-    await upsertSetting(c.get("db"), "announcement", JSON.parse(toJson(c.req.valid("json").announcement) ?? "{}"));
+    const b = c.req.valid("json");
+    await upsertSetting(c.get("db"), "announcement", JSON.parse(toJson(b.announcement) ?? "{}"));
+    if (b.disclaimer) await upsertSetting(c.get("db"), "disclaimer", JSON.parse(toJson(b.disclaimer) ?? "{}"));
     return c.json({ ok: true as const }, 200);
   },
 );
