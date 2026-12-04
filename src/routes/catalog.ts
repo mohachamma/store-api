@@ -25,6 +25,8 @@ export const ProductSummarySchema = z
     compareAtPrice: z.number().int().nullable(),
     image: ImageSchema,
     category: CategorySchema,
+    /** The brand the owner chose for the product (null when none, or the brand is hidden). */
+    brand: z.object({ slug: z.string(), name: z.string() }).nullable(),
     isNew: z.boolean(),
     /** One entry per color of the product, for the small round swatches (hex null = unknown, show a neutral dot). */
     colors: z.array(z.object({ name: z.string(), hex: z.string().nullable() })),
@@ -264,6 +266,7 @@ const ListQuery = z.object({
   locale: LocaleQuery,
   q: z.string().trim().max(100).optional().openapi({ description: "Search in product names (any language)" }),
   category: z.string().optional().openapi({ description: "Category slug" }),
+  brand: z.string().optional().openapi({ description: "Brand slug: only this brand's products" }),
   size: z.string().max(10).optional(),
   audience: z.enum(["women", "men"]).optional().openapi({ description: "Products for women (or men); unisex products appear in both" }),
   color: z.string().max(40).optional(),
@@ -274,7 +277,7 @@ const ListQuery = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
-type ListFilters = Pick<z.infer<typeof ListQuery>, "q" | "category" | "size" | "color" | "minPrice" | "maxPrice" | "audience">;
+type ListFilters = Pick<z.infer<typeof ListQuery>, "q" | "category" | "brand" | "size" | "color" | "minPrice" | "maxPrice" | "audience">;
 
 /** WHERE clauses shared by the product list and the filter options. `skip` leaves a dimension out (so its own options stay visible). */
 function listWhere(q: ListFilters, skip: Array<keyof ListFilters> = []) {
@@ -285,6 +288,7 @@ function listWhere(q: ListFilters, skip: Array<keyof ListFilters> = []) {
 
   if (q.audience) where.push(`p.audience in ('unisex', ${add(q.audience)})`);
   if (q.category && use("category")) where.push(`c.slug = ${add(q.category)}`);
+  if (q.brand && use("brand")) where.push(`b.slug = ${add(q.brand)}`);
   if (q.q && use("q")) {
     const like = add(`%${q.q.replace(/[\\%_]/g, "\\$&")}%`);
     where.push(`(p.name->>'ar' ilike ${like} or p.name->>'fr' ilike ${like} or p.name->>'en' ilike ${like} or c.name->>'ar' ilike ${like} or c.name->>'fr' ilike ${like} or c.name->>'en' ilike ${like})`);
@@ -356,6 +360,7 @@ catalogRoutes.openapi(
     const forColors = listWhere(q, ["color"]);
     const forPrice = listWhere(q, ["minPrice", "maxPrice"]);
     const base = `from public.products p join public.categories c on c.id = p.category_id and c.is_active
+      left join public.brands b on b.id = p.brand_id and b.is_active
       join lateral (select v.price from public.product_variants v where v.product_id = p.id order by v.price, v.id limit 1) mv on true`;
     const [total, categories, sizes, colors, price] = await Promise.all([
       db.query<{ n: number }>(`select count(*)::int as n ${base} where ${all.where}`, all.params),
@@ -485,4 +490,34 @@ catalogRoutes.openapi(
 catalogRoutes.openapi(
   createRoute({ method: "get", path: "/catalog/brands", tags: ["Catalog"], summary: "Active brands in display order", responses: { 200: json(z.array(BrandSchema), "OK") } }),
   async (c) => c.json(await getBrands(c.get("db")), 200),
+);
+
+const BrandPageSchema = z
+  .object({ id: z.string().uuid(), slug: z.string(), name: z.string(), logo: ImageSchema, href: z.string().nullable(), productCount: z.number().int() })
+  .openapi("BrandPage");
+
+catalogRoutes.openapi(
+  createRoute({
+    method: "get",
+    path: "/catalog/brands/{slug}",
+    tags: ["Catalog"],
+    summary: "One brand with its number of published products (the products come from GET /catalog/products?brand=slug)",
+    request: { params: z.object({ slug: z.string() }) },
+    responses: { 200: json(BrandPageSchema, "OK"), ...notFound },
+  }),
+  async (c) => {
+    const { slug } = c.req.valid("param");
+    const row = (
+      await c.get("db").query<{ id: string; slug: string; name: string; logo_path: string | null; link_url: string | null; n: number }>(
+        `select b.id, b.slug, b.name, b.logo_path, b.link_url,
+                (select count(*)::int from public.products p
+                  join public.categories c on c.id = p.category_id and c.is_active
+                  where p.brand_id = b.id and p.is_published and exists (select 1 from public.product_variants v where v.product_id = p.id)) as n
+           from public.brands b where b.slug = $1 and b.is_active`,
+        [slug],
+      )
+    )[0];
+    if (!row) throw new ApiError(404, "not_found", "Brand not found");
+    return c.json({ id: row.id, slug: row.slug, name: row.name, logo: { url: imageUrl(row.logo_path) ?? "", alt: row.name }, href: row.link_url, productCount: Number(row.n) }, 200);
+  },
 );

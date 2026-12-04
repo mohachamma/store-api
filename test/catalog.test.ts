@@ -172,3 +172,30 @@ describe("openapi", () => {
     expect(Object.keys(body.components.schemas)).toEqual(expect.arrayContaining(["Home", "Product", "ProductSummary", "Offer", "BrandsStrip", "Sale"]));
   });
 });
+
+describe("brand pages", () => {
+  it("a product shows its brand, and the brand's page lists only its own products", async () => {
+    const { rows: prods } = await pg.query<{ id: string; slug: string }>(`select id, slug from products where is_published order by created_at limit 2`);
+    await pg.query(`insert into brands (slug, name, is_active) values ('zeta', 'Zeta', true), ('hidden-co', 'Hidden Co', false) on conflict do nothing`);
+    await pg.query(`update products set brand_id = (select id from brands where slug = 'zeta') where id = $1`, [prods[0]!.id]);
+    await pg.query(`update products set brand_id = (select id from brands where slug = 'hidden-co') where id = $1`, [prods[1]!.id]);
+
+    const mine = await get<Array<{ slug: string; brand: { slug: string; name: string } | null }>>("/catalog/products?brand=zeta&limit=50");
+    expect(mine.body.map((p) => p.slug)).toEqual([prods[0]!.slug]);
+    expect(mine.body[0]!.brand).toEqual({ slug: "zeta", name: "Zeta" });
+
+    // a hidden brand is not shown on the product and has no page
+    const all = await get<Array<{ slug: string; brand: unknown }>>("/catalog/products?limit=100");
+    expect(all.body.find((p) => p.slug === prods[1]!.slug)!.brand).toBeNull();
+    expect((await get("/catalog/brands/hidden-co")).status).toBe(404);
+    expect((await get("/catalog/brands/nope")).status).toBe(404);
+
+    const page = await get<{ name: string; productCount: number }>("/catalog/brands/zeta");
+    expect(page.status).toBe(200);
+    expect(page.body).toMatchObject({ name: "Zeta", productCount: 1 });
+
+    // the filter options follow the brand too
+    const f = await get<{ total: number }>("/catalog/filters?brand=zeta");
+    expect(f.body.total).toBe(1);
+  });
+});

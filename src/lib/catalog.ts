@@ -15,6 +15,8 @@ export interface SummaryRow {
   is_new: boolean;
   category_slug: string;
   category_name: unknown;
+  brand_slug: string | null;
+  brand_name: string | null;
   price: number;
   compare_at_price: number | null;
   image_path: string | null;
@@ -25,13 +27,14 @@ export interface SummaryRow {
 
 /** Published products with their cheapest variant and first image. Append WHERE / ORDER BY yourself. */
 export const SUMMARY_SQL = `
-  select p.id, p.slug, p.name, p.is_new, c.slug as category_slug, c.name as category_name,
+  select p.id, p.slug, p.name, p.is_new, c.slug as category_slug, c.name as category_name, b.slug as brand_slug, b.name as brand_name,
          mv.price, mv.compare_at_price, img.path as image_path, img.alt as image_alt,
          (select jsonb_agg(jsonb_build_object('color', x.color, 'color_hex', x.color_hex) order by lower(x.color))
             from (select distinct on (lower(v.color)) v.color, v.color_hex, v.id as first_id from public.product_variants v
                    where v.product_id = p.id and v.color <> '' order by lower(v.color), v.id) x) as colors
     from public.products p
     join public.categories c on c.id = p.category_id and c.is_active
+    left join public.brands b on b.id = p.brand_id and b.is_active
     join lateral (select v.price, v.compare_at_price from public.product_variants v
                    where v.product_id = p.id order by v.price, v.id limit 1) mv on true
     left join lateral (select i.path, i.alt from public.product_images i
@@ -48,6 +51,7 @@ export function toSummary(r: SummaryRow, locale: Locale) {
     compareAtPrice: r.compare_at_price && Number(r.compare_at_price) > Number(r.price) ? Number(r.compare_at_price) : null,
     image: { url: imageUrl(r.image_path) ?? "", alt: pickOrNull(r.image_alt, locale) ?? name },
     category: { slug: r.category_slug, name: pick(r.category_name, locale) },
+    brand: r.brand_slug && r.brand_name ? { slug: r.brand_slug, name: r.brand_name } : null,
     isNew: Boolean(r.is_new),
     colors: (r.colors ?? []).map((c) => ({ name: c.color, hex: swatchHex(c.color, c.color_hex) })),
   };
