@@ -114,6 +114,80 @@ adminHomeRoutes.openapi(
 );
 
 // ---------------------------------------------------------------------------
+// Looks: outfit photos shown as a row on the home page (all published looks) and on their collection's page.
+// Tapping a look opens its first product.
+// ---------------------------------------------------------------------------
+const AdminLook = z
+  .object({ id: z.string().uuid(), imageUrl: z.string(), alt: OptionalI18nSchema, collectionId: z.string().uuid().nullable(), productIds: z.array(z.string().uuid()), isPublished: z.boolean() })
+  .openapi("AdminLook");
+const LookInput = z
+  .object({
+    imageUrl: z.string().min(1).max(1000).refine((v) => !v.startsWith("data:"), "Inline images are not allowed; upload the file"),
+    alt: OptionalI18nSchema.default({ ar: "", fr: "", en: "" }),
+    collectionId: z.string().uuid().nullable().default(null),
+    productIds: z.array(z.string().uuid()).max(12).default([]),
+    isPublished: z.boolean().default(true),
+  })
+  .openapi("LookInput");
+type LookRow = { id: string; image_path: string; alt: unknown; collection_id: string | null; is_published: boolean; product_ids: string[] | null };
+const LOOK_SELECT = `select l.id, l.image_path, l.alt, l.collection_id, l.is_published,
+         (select array_agg(lp.product_id order by lp.sort_order) from public.look_products lp where lp.look_id = l.id) as product_ids
+    from public.looks l`;
+const lookOut = (r: LookRow) => ({ id: r.id, imageUrl: imageUrl(r.image_path)!, alt: full(r.alt), collectionId: r.collection_id, productIds: r.product_ids ?? [], isPublished: r.is_published });
+
+const saveLook = (db: Db, id: string | null, b: z.infer<typeof LookInput>) =>
+  db.tx(async (q) => {
+    if (b.collectionId && !(await q.query(`select 1 from public.collections where id = $1`, [b.collectionId])).length) throw new ApiError(422, "unknown_collection", "The collection does not exist");
+    const alt = toJson(b.alt);
+    let lid = id;
+    if (lid) {
+      const r = await q.query(`update public.looks set image_path = $2, alt = $3::jsonb, collection_id = $4, is_published = $5 where id = $1 returning id`, [lid, toStoredPath(b.imageUrl), alt, b.collectionId, b.isPublished]);
+      if (!r.length) throw new ApiError(404, "not_found", "Look not found");
+    } else {
+      lid = (await q.query<{ id: string }>(
+        `insert into public.looks (image_path, alt, collection_id, is_published, sort_order)
+         values ($1, $2::jsonb, $3, $4, (select coalesce(max(sort_order), 0) + 1 from public.looks)) returning id`,
+        [toStoredPath(b.imageUrl), alt, b.collectionId, b.isPublished],
+      ))[0]!.id;
+    }
+    await q.query(`delete from public.look_products where look_id = $1`, [lid]);
+    const ids = [...new Set(b.productIds)];
+    if (ids.length) {
+      const ok = await q.query(`select id from public.products where id = any($1::uuid[])`, [ids]);
+      if (ok.length !== ids.length) throw new ApiError(422, "unknown_product", "One of the products does not exist");
+      await q.query(`insert into public.look_products (look_id, product_id, sort_order) select $1, x.id, x.ord - 1 from unnest($2::uuid[]) with ordinality as x(id, ord)`, [lid, ids]);
+    }
+    return (await q.query<LookRow>(`${LOOK_SELECT} where l.id = $1`, [lid]))[0]!;
+  });
+
+adminHomeRoutes.openapi(
+  createRoute({ method: "get", path: "/admin/looks", tags: ["Admin"], security, summary: "Looks (outfit photos) in display order, with their products", responses: { 200: json(z.array(AdminLook), "OK"), ...errors } }),
+  async (c) => c.json((await c.get("db").query<LookRow>(`${LOOK_SELECT} order by l.sort_order, l.created_at, l.id`)).map(lookOut), 200),
+);
+adminHomeRoutes.openapi(
+  createRoute({ method: "post", path: "/admin/looks", tags: ["Admin"], security, summary: "Add a look (goes last); its first product opens when tapped", request: { body: body(LookInput) }, responses: { 200: json(AdminLook, "Created"), ...errors } }),
+  async (c) => c.json(lookOut(await saveLook(c.get("db"), null, c.req.valid("json"))), 200),
+);
+adminHomeRoutes.openapi(
+  createRoute({ method: "put", path: "/admin/looks/{id}", tags: ["Admin"], security, summary: "Edit a look (the product list is replaced)", request: { params: Id, body: body(LookInput) }, responses: { 200: json(AdminLook, "Updated"), ...errors } }),
+  async (c) => c.json(lookOut(await saveLook(c.get("db"), c.req.valid("param").id, c.req.valid("json"))), 200),
+);
+adminHomeRoutes.openapi(
+  createRoute({ method: "delete", path: "/admin/looks/{id}", tags: ["Admin"], security, summary: "Delete a look (its products stay)", request: { params: Id }, responses: { 200: json(Ok, "Deleted"), ...errors } }),
+  async (c) => {
+    if (!(await c.get("db").query(`delete from public.looks where id = $1 returning id`, [c.req.valid("param").id])).length) throw new ApiError(404, "not_found", "Look not found");
+    return c.json({ ok: true as const }, 200);
+  },
+);
+adminHomeRoutes.openapi(
+  createRoute({ method: "post", path: "/admin/looks/{id}/move", tags: ["Admin"], security, summary: "Move a look one step earlier (-1) or later (1)", request: { params: Id, body: body(z.object({ direction: z.union([z.literal(-1), z.literal(1)]) })) }, responses: { 200: json(Ok, "Moved"), ...errors } }),
+  async (c) => {
+    await c.get("db").tx((q) => moveRow(q, "looks", c.req.valid("param").id, c.req.valid("json").direction));
+    return c.json({ ok: true as const }, 200);
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Newsletter: block settings + subscribers
 // ---------------------------------------------------------------------------
 const NewsletterSettings = z.object({ enabled: z.boolean(), title: I18nSchema, subtitle: OptionalI18nSchema, button: I18nSchema })

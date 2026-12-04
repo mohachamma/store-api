@@ -107,3 +107,33 @@ describe("newsletter", () => {
     expect((await home()).newsletter).toBeNull();
   });
 });
+
+describe("looks (dashboard)", () => {
+  it("lists the sample looks, adds one with products, reorders, hides and deletes it", async () => {
+    const before = (await admin("GET", "/admin/looks")).body;
+    expect(before.length).toBeGreaterThan(0);
+    const homeBefore = (await home()).looks.length;
+    const prods = (await pg.query<{ id: string; slug: string }>(`select id, slug from public.products where is_published order by slug limit 2`)).rows;
+    const add = await admin("POST", "/admin/looks", { imageUrl: "https://img.example.com/uploads/look.webp", alt: { ar: "إطلالة", fr: "", en: "" }, productIds: [prods[1]!.id, prods[0]!.id] });
+    expect(add.status).toBe(200);
+    expect(add.body).toMatchObject({ imageUrl: "https://img.example.com/uploads/look.webp", collectionId: null, productIds: [prods[1]!.id, prods[0]!.id], isPublished: true });
+    const id = add.body.id as string;
+    let h = await home();
+    expect(h.looks).toHaveLength(homeBefore + 1);
+    expect(h.looks.at(-1)).toMatchObject({ id, productSlugs: [prods[1]!.slug, prods[0]!.slug], image: { alt: "إطلالة" } });
+    await admin("POST", `/admin/looks/${id}/move`, { direction: -1 });
+    expect((await home()).looks.at(-2).id).toBe(id);
+    await admin("PUT", `/admin/looks/${id}`, { imageUrl: "https://img.example.com/uploads/look.webp", productIds: [], isPublished: false });
+    h = await home();
+    expect(h.looks.find((l: { id: string }) => l.id === id)).toBeUndefined();
+    expect((await admin("DELETE", `/admin/looks/${id}`)).status).toBe(200);
+    expect((await admin("GET", "/admin/looks")).body).toHaveLength(before.length);
+  });
+  it("refuses unknown products or collections and inline images", async () => {
+    const img = "https://img.example.com/uploads/look.webp";
+    expect((await admin("POST", "/admin/looks", { imageUrl: img, productIds: ["00000000-0000-0000-0000-000000000001"] })).status).toBe(422);
+    expect((await admin("POST", "/admin/looks", { imageUrl: img, collectionId: "00000000-0000-0000-0000-000000000001" })).status).toBe(422);
+    expect((await admin("POST", "/admin/looks", { imageUrl: "data:image/png;base64,AAAA" })).status).toBe(422);
+    expect((await api("GET", "/admin/looks")).status).toBe(401);
+  });
+});
