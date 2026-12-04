@@ -39,6 +39,28 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(() => pg.close());
 
+describe("footer legal notice", () => {
+  const site = async (locale: string) => ((await (await app.request(`/catalog/site?locale=${locale}`)).json()) as { disclaimer: string | null }).disclaimer;
+
+  it("ships with the owner's wording in the three languages", async () => {
+    expect(await site("fr")).toMatch(/boutique indépendante/);
+    expect(await site("en")).toMatch(/independent store/);
+    expect(await site("ar")).toMatch(/متجر مستقل/);
+  });
+
+  it("can be changed, is left alone by a save that does not mention it, and can be emptied", async () => {
+    await call("PUT", "/admin/site", { json: { announcement: { ar: "x", fr: "", en: "" }, disclaimer: { ar: "إشعار جديد", fr: "Nouvel avis", en: "New notice" } } });
+    expect(await site("en")).toBe("New notice");
+    expect((await call("GET", "/admin/site")).body.disclaimer.fr).toBe("Nouvel avis");
+
+    await call("PUT", "/admin/site", { json: { announcement: { ar: "y", fr: "", en: "" } } });
+    expect(await site("en")).toBe("New notice");
+
+    await call("PUT", "/admin/site", { json: { announcement: { ar: "y", fr: "", en: "" }, disclaimer: { ar: "", fr: "", en: "" } } });
+    expect(await site("en")).toBeNull();
+  });
+});
+
 describe("store name and logo", () => {
   it("starts with a default name, and what the owner saves is what the storefront gets", async () => {
     const site = async () => (await call("GET", "/catalog/site", { token: null })).body;

@@ -126,6 +126,8 @@ const SaleSchema = z
 const SiteSchema = z
   .object({
     announcement: z.string().nullable(),
+    /** Legal notice for the footer of every page (independent store, trademarks belong to their owners); null when the owner emptied it. */
+    disclaimer: z.string().nullable(),
     /** The store's own name and logo (edited in the dashboard); logoUrl is null until a logo is uploaded. */
     brand: z.object({ name: z.string(), logoUrl: z.string().nullable(), iconUrl: z.string().nullable().openapi({ description: "Square app icon (browser tab and phone home screen); null until uploaded" }) }),
   })
@@ -151,8 +153,8 @@ catalogRoutes.openapi(
   async (c) => {
     const { locale } = c.req.valid("query");
     const db = c.get("db");
-    const [a, brand] = await Promise.all([getSetting(db, "announcement"), getBrand(db)]);
-    return c.json({ announcement: pickOrNull(a, locale), brand }, 200);
+    const [a, brand, d] = await Promise.all([getSetting(db, "announcement"), getBrand(db), getSetting(db, "disclaimer")]);
+    return c.json({ announcement: pickOrNull(a, locale), disclaimer: pickOrNull(d, locale), brand }, 200);
   },
 );
 
