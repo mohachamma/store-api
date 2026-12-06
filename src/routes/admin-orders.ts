@@ -286,6 +286,31 @@ adminOrderRoutes.openapi(
   },
 );
 
+adminOrderRoutes.openapi(
+  createRoute({
+    method: "delete",
+    path: "/admin/orders/{id}",
+    tags: ["Admin"],
+    security,
+    summary: "Delete an order for good (owner's choice). A pending or confirmed order first gives its stock back; a used discount code gets its use back. Nothing is sent to the delivery company.",
+    request: { params: IdParam },
+    responses: { 200: json(z.object({ ok: z.literal(true), stockRestored: z.boolean() }).openapi("OrderDeleted"), "Deleted"), ...errors },
+  }),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    const stockRestored = await c.get("db").tx(async (q) => {
+      const cur = (await q.query<{ status: string; discount_code_id: string | null }>(`select status, discount_code_id from public.orders where id = $1 for update`, [id]))[0];
+      if (!cur) throw new ApiError(404, "not_found", "Order not found");
+      const restore = cur.status === "pending" || cur.status === "confirmed";
+      if (restore) await q.query(`select public.cancel_order($1)`, [id]);
+      if (cur.discount_code_id) await q.query(`update public.discount_codes set used_count = greatest(used_count - 1, 0) where id = $1`, [cur.discount_code_id]);
+      await q.query(`delete from public.orders where id = $1`, [id]);
+      return restore;
+    });
+    return c.json({ ok: true as const, stockRestored }, 200);
+  },
+);
+
 // ---------------------------------------------------------------------------
 // Statistics for the dashboard overview
 // ---------------------------------------------------------------------------
