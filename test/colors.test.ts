@@ -39,6 +39,9 @@ describe("color swatches (public)", () => {
     expect(tee.colors.map((c) => c.name).sort()).toEqual(["black", "cream"]);
     expect(tee.colors.find((c) => c.name === "black")!.hex).toBe("#111111");
     expect(tee.colors.find((c) => c.name === "cream")!.hex).toMatch(/^#[0-9a-f]{6}$/);
+    // Each color carries its own first photo, so the card can swap to it.
+    const detail = (await api("GET", `/catalog/products/${tee.slug}`)).body as { images: { url: string; color: string | null }[] };
+    for (const c of tee.colors as unknown as { name: string; image: string | null }[]) expect(c.image).toBe(detail.images.find((i) => i.color === c.name)?.url ?? null);
   });
   it("the product page has swatch hex per variant and photos linked to colors", async () => {
     const p = (await api("GET", "/catalog/products/heavy-tee-cream")).body;
@@ -67,7 +70,7 @@ describe("choosing colors in the dashboard", () => {
     expect(pub.images[0].color).toBe(v0.color);
     expect(pub.images[1]?.color ?? null).toBeNull();
     const card = (await api("GET", "/catalog/products?q=denim")).body.find((p: { slug: string }) => p.slug === "denim-track-jacket");
-    expect(card.colors).toEqual([{ name: v0.color, hex: "#c9ad82" }, { name: "Terracotta", hex: null }]);
+    expect(card.colors).toEqual([{ name: v0.color, hex: "#c9ad82", image: cur.images[0].url }, { name: "Terracotta", hex: null, image: null }]);
     expect((await admin("GET", `/admin/products/${id}`)).body.images[0].color).toBe(v0.color);
   });
   it("refuses a color that is not #rrggbb", async () => {
