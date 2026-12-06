@@ -23,6 +23,7 @@ import { adminAdsRoutes } from "./routes/admin-ads.js";
 import { adminCustomerRoutes } from "./routes/admin-customers.js";
 import { adminTeamRoutes } from "./routes/admin-team.js";
 import { adminProfitRoutes } from "./routes/admin-profit.js";
+import { adminStoreSalesRoutes } from "./routes/admin-store-sales.js";
 import { adminStoreRoutes } from "./routes/admin-store.js";
 import { adminRoutes } from "./routes/admin.js";
 import { authRoutes } from "./routes/auth.js";
@@ -40,7 +41,7 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.29.0",
+    version: "0.30.0",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
@@ -106,6 +107,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", adminCatalogRoutes);
   app.route("/", adminStoreRoutes);
   app.route("/", adminProfitRoutes);
+  app.route("/", adminStoreSalesRoutes);
   app.route("/", adminAdsRoutes);
   app.route("/", adminCustomerRoutes);
   app.route("/", adminTeamRoutes);
