@@ -238,6 +238,27 @@ describe("admin: orders", () => {
     expect(await stock("HEAVY-TEE-CREAM-S")).toBe(before);
   });
 
+  it("deleting an order removes it for good, giving the stock back only while it was pending or confirmed", async () => {
+    const before = await stock("HEAVY-TEE-CREAM-S");
+    const r = await place([{ sku: "HEAVY-TEE-CREAM-S", qty: 1 }]);
+    const oid = (await pg.query<{ id: string }>(`select id from orders where order_number = $1`, [r.body.orderNumber])).rows[0]!.id;
+    const d = await admin("DELETE", `/admin/orders/${oid}`);
+    expect(d.body).toEqual({ ok: true, stockRestored: true });
+    expect(await stock("HEAVY-TEE-CREAM-S")).toBe(before);
+    expect((await pg.query(`select 1 from orders where id = $1`, [oid])).rows).toHaveLength(0);
+    expect((await pg.query(`select 1 from order_items where order_id = $1`, [oid])).rows).toHaveLength(0);
+    expect((await admin("GET", `/admin/orders/${oid}`)).status).toBe(404);
+    expect((await admin("DELETE", `/admin/orders/${oid}`)).status).toBe(404);
+
+    const r2 = await place([{ sku: "HEAVY-TEE-CREAM-S", qty: 1 }]);
+    const oid2 = (await pg.query<{ id: string }>(`select id from orders where order_number = $1`, [r2.body.orderNumber])).rows[0]!.id;
+    await admin("POST", `/admin/orders/${oid2}/confirm`, { trackingNumber: "T-DEL-1" });
+    await admin("POST", `/admin/orders/${oid2}/status`, { status: "shipped" });
+    expect((await admin("DELETE", `/admin/orders/${oid2}`)).body).toEqual({ ok: true, stockRestored: false });
+    expect(await stock("HEAVY-TEE-CREAM-S")).toBe(before - 1);
+    expect((await api("DELETE", `/admin/orders/${oid2}`)).status).toBe(401);
+  });
+
   it("answers 404 for unknown orders and 422 for bad input", async () => {
     const none = "00000000-0000-4000-8000-000000000099";
     expect((await admin("GET", `/admin/orders/${none}`)).status).toBe(404);
