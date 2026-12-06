@@ -54,3 +54,30 @@ describe("sold-out colors and sizes are visible to the owner", () => {
     expect([409, 422]).toContain(order.status);
   });
 });
+
+describe("overview loads only what the owner opens", () => {
+  it("skips the lists when asked, and gives low stock per product, then one product's stock on demand", async () => {
+    const bare = (await api("GET", "/admin/stats/overview?include=")).body;
+    expect(bare.topProducts).toEqual([]);
+    expect(bare.lowStock).toEqual([]);
+    expect(typeof bare.revenue.today).toBe("number");
+    const full = (await api("GET", "/admin/stats/overview")).body;
+    expect(full.lowStock.length).toBeGreaterThan(0); // old behaviour kept
+
+    const products = (await api("GET", "/admin/stats/low-stock")).body as { productId: string; name: string; lowVariants: number; soldOutVariants: number; minStock: number }[];
+    const tee = products.find((p) => p.name.toLowerCase().includes("tee") || p.name.includes("تيشرت"));
+    expect(tee).toBeDefined();
+    expect(new Set(products.map((p) => p.productId)).size).toBe(products.length); // one row per product
+    expect(tee!.soldOutVariants).toBeGreaterThanOrEqual(2);
+    expect(tee!.minStock).toBe(0);
+
+    const left = (await api("GET", `/admin/stats/low-stock/${tee!.productId}`)).body as { color: string; size: string; stock: number }[];
+    const count = Number((await pg.query(`select count(*) from product_variants where product_id = $1`, [tee!.productId])).rows[0]!.count);
+    expect(left.length).toBe(count);
+    expect(left.filter((v) => v.stock === 0).length).toBe(tee!.soldOutVariants);
+
+    expect((await api("GET", "/admin/stats/low-stock/00000000-0000-0000-0000-000000000000")).status).toBe(404);
+    const top = (await api("GET", "/admin/stats/top-products?limit=3")).body;
+    expect(Array.isArray(top) && top.length <= 3).toBe(true);
+  });
+});
