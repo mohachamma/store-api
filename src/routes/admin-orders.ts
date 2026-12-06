@@ -326,9 +326,20 @@ const Overview = z
   .openapi("AdminOverview");
 
 adminOrderRoutes.openapi(
-  createRoute({ method: "get", path: "/admin/stats/overview", tags: ["Admin"], security, summary: "Dashboard numbers (days are counted in Algeria time). Revenue ignores cancelled and returned orders.", request: { query: LocaleOnly }, responses: { 200: json(Overview, "OK"), ...errors } }),
+  createRoute({
+    method: "get", path: "/admin/stats/overview", tags: ["Admin"], security,
+    summary: "Dashboard numbers (days are counted in Algeria time). Revenue ignores cancelled and returned orders.",
+    request: {
+      query: LocaleOnly.extend({
+        include: z.string().max(40).optional().openapi({ description: "Comma list of the lists to compute: `topProducts`, `lowStock`. Omitted = both (old behaviour); empty = none (they come back as [])." }),
+      }),
+    },
+    responses: { 200: json(Overview, "OK"), ...errors },
+  }),
   async (c) => {
-    const { locale } = c.req.valid("query");
+    const { locale, include } = c.req.valid("query");
+    const wanted = include === undefined ? null : new Set(include.split(",").map((x) => x.trim()));
+    const want = (k: string) => wanted === null || wanted.has(k);
     const db = c.get("db");
     const TZ = "Africa/Algiers";
     const day = `date_trunc('day', now() at time zone '${TZ}') at time zone '${TZ}'`;
@@ -348,20 +359,15 @@ adminOrderRoutes.openapi(
           group by g.n order by g.n desc`,
       ),
       db.query<{ status: string; n: number }>(`select status, count(*)::int as n from public.orders group by status`),
-      db.query<{ id: string; name: unknown; image_path: string | null; units: number; revenue: number }>(
-        `select p.id, p.name, img.path as image_path, sum(i.quantity)::int as units, sum(i.line_total)::int as revenue
-           from public.order_items i
-           join public.orders o on o.id = i.order_id and ${live} and o.created_at >= now() - interval '30 days'
-           join public.product_variants v on v.id = i.variant_id join public.products p on p.id = v.product_id
-           left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
-          group by p.id, p.name, img.path order by units desc, revenue desc limit 5`,
-      ),
-      db.query<{ id: string; name: unknown; size: string; color: string; stock: number; image_path: string | null }>(
-        `select v.id, p.name, v.size, v.color, v.stock, img.path as image_path
-           from public.product_variants v join public.products p on p.id = v.product_id and p.is_published
-           left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
-          where v.stock <= 3 order by v.stock, p.name->>'ar' limit 8`,
-      ),
+      want("topProducts") ? topProductsQuery(db, 5) : Promise.resolve([]),
+      want("lowStock")
+        ? db.query<{ id: string; name: unknown; size: string; color: string; stock: number; image_path: string | null }>(
+            `select v.id, p.name, v.size, v.color, v.stock, img.path as image_path
+               from public.product_variants v join public.products p on p.id = v.product_id and p.is_published
+               left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
+              where v.stock <= ${LOW_STOCK} order by v.stock, p.name->>'ar' limit 8`,
+          )
+        : Promise.resolve([]),
     ]);
     const t = totals[0]!;
     const counts = Object.fromEntries(byStatus.map((r) => [r.status, Number(r.n)]));
@@ -377,6 +383,82 @@ adminOrderRoutes.openapi(
       },
       200,
     );
+  },
+);
+
+const LOW_STOCK = 3;
+type Db = AppEnv["Variables"]["db"];
+
+/** Best sellers of the last 30 days (by units), live orders only. */
+function topProductsQuery(db: Db, limit: number) {
+  return db.query<{ id: string; name: unknown; image_path: string | null; units: number; revenue: number }>(
+    `select p.id, p.name, img.path as image_path, sum(i.quantity)::int as units, sum(i.line_total)::int as revenue
+       from public.order_items i
+       join public.orders o on o.id = i.order_id and o.status not in ('cancelled', 'returned') and o.created_at >= now() - interval '30 days'
+       join public.product_variants v on v.id = i.variant_id join public.products p on p.id = v.product_id
+       left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
+      group by p.id, p.name, img.path order by units desc, revenue desc limit ${Number(limit)}`,
+  );
+}
+
+const TopProduct = z.object({ id: z.string(), name: z.string(), image: z.string(), unitsSold: z.number().int(), revenue: z.number().int() }).openapi("AdminTopProduct");
+
+adminOrderRoutes.openapi(
+  createRoute({
+    method: "get", path: "/admin/stats/top-products", tags: ["Admin"], security,
+    summary: "Best sellers of the last 30 days (loaded only when the owner opens the section)",
+    request: { query: LocaleOnly.extend({ limit: z.coerce.number().int().min(1).max(20).default(5) }) },
+    responses: { 200: json(z.array(TopProduct), "OK"), ...errors },
+  }),
+  async (c) => {
+    const { locale, limit } = c.req.valid("query");
+    const rows = await topProductsQuery(c.get("db"), limit);
+    return c.json(rows.map((p) => ({ id: p.id, name: pick(p.name, locale), image: imageUrl(p.image_path) ?? "", unitsSold: Number(p.units), revenue: Number(p.revenue) })), 200);
+  },
+);
+
+const LowStockProduct = z
+  .object({ productId: z.string(), name: z.string(), image: z.string(), lowVariants: z.number().int(), soldOutVariants: z.number().int(), minStock: z.number().int() })
+  .openapi("AdminLowStockProduct");
+
+adminOrderRoutes.openapi(
+  createRoute({
+    method: "get", path: "/admin/stats/low-stock", tags: ["Admin"], security,
+    summary: `Published products with at least one variant at ${LOW_STOCK} pieces or fewer — names only, one row per product (tap one to see its stock)`,
+    request: { query: LocaleOnly.extend({ limit: z.coerce.number().int().min(1).max(100).default(30) }) },
+    responses: { 200: json(z.array(LowStockProduct), "OK"), ...errors },
+  }),
+  async (c) => {
+    const { locale, limit } = c.req.valid("query");
+    const rows = await c.get("db").query<{ id: string; name: unknown; image_path: string | null; low: number; out: number; min: number }>(
+      `select p.id, p.name, img.path as image_path,
+              count(*)::int as low, count(*) filter (where v.stock = 0)::int as out, min(v.stock)::int as min
+         from public.product_variants v join public.products p on p.id = v.product_id and p.is_published
+         left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
+        where v.stock <= ${LOW_STOCK}
+        group by p.id, p.name, img.path order by min(v.stock), count(*) desc, p.name->>'ar' limit $1`,
+      [limit],
+    );
+    return c.json(rows.map((r) => ({ productId: r.id, name: pick(r.name, locale), image: imageUrl(r.image_path) ?? "", lowVariants: Number(r.low), soldOutVariants: Number(r.out), minStock: Number(r.min) })), 200);
+  },
+);
+
+adminOrderRoutes.openapi(
+  createRoute({
+    method: "get", path: "/admin/stats/low-stock/{productId}", tags: ["Admin"], security,
+    summary: "Stock left of one product, per color and size (every variant, sizes in order)",
+    request: { params: z.object({ productId: z.string().uuid() }) },
+    responses: { 200: json(z.array(z.object({ variantId: z.string(), color: z.string(), size: z.string(), stock: z.number().int() }).openapi("AdminStockLeft")), "OK"), ...errors },
+  }),
+  async (c) => {
+    const { productId } = c.req.valid("param");
+    const rows = await c.get("db").query<{ id: string; color: string; size: string; stock: number }>(
+      `select v.id, v.color, v.size, v.stock from public.product_variants v where v.product_id = $1
+        order by lower(v.color), coalesce(array_position(array['XXS','XS','S','M','L','XL','XXL','XXXL'], v.size), 100), v.size`,
+      [productId],
+    );
+    if (rows.length === 0) throw new ApiError(404, "not_found", "Product not found");
+    return c.json(rows.map((r) => ({ variantId: r.id, color: r.color, size: r.size, stock: Number(r.stock) })), 200);
   },
 );
 
