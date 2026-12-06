@@ -29,7 +29,7 @@ export const ProductSummarySchema = z
     brand: z.object({ slug: z.string(), name: z.string() }).nullable(),
     isNew: z.boolean(),
     /** One entry per color of the product, for the small round swatches (hex null = unknown, show a neutral dot). */
-    colors: z.array(z.object({ name: z.string(), hex: z.string().nullable() })),
+    colors: z.array(z.object({ name: z.string(), hex: z.string().nullable(), image: z.string().nullable().openapi({ description: "First photo linked to this color (for swapping the card photo), or null" }) })),
   })
   .openapi("ProductSummary");
 
