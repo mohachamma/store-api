@@ -154,6 +154,15 @@ const ProfitReport = z
       returnFees: z.number().int(),
       lostGoods: z.number().int().openapi({ description: "Cost of returned goods that cannot be resold (only when the setting says so)" }),
     }),
+    inStore: z
+      .object({
+        entries: z.number().int(),
+        units: z.number().int(),
+        sales: z.number().int().openapi({ description: "Money taken in the physical shop" }),
+        productCost: z.number().int(),
+        itemsWithoutCost: z.number().int(),
+      })
+      .openapi({ description: "Sales recorded in the physical shop (counted by the day they were sold)" }),
     expenses: z.object({ total: z.number().int(), byCategory: z.array(z.object({ category: z.enum(CATEGORIES), amount: z.number().int() })) }),
     netProfit: z.number().int(),
     returnRatePercent: z.number().int().openapi({ description: "Returned parcels out of delivered + returned" }),
@@ -184,7 +193,7 @@ adminProfitRoutes.openapi(
     security,
     summary:
       "Net profit for a period (default: this month, Algeria time). Counts parcels by the day they were delivered or returned: " +
-      "sales + delivery fees collected − product cost − delivery cost − card fees − losses on returns − expenses.",
+      "sales (website + shop) + delivery fees collected − product cost − delivery cost − card fees − losses on returns − expenses.",
     request: { query: ProfitQuery },
     responses: { 200: json(ProfitReport, "OK"), ...errors },
   }),
@@ -200,7 +209,8 @@ adminProfitRoutes.openapi(
     const lineShare = `i.line_total::numeric / nullif(o.subtotal, 0)`;
     const productKey = `coalesce(v.product_id::text, i.product_name)`;
     const settings = await readSettings(db);
-    const [d, dItems, r, rItems, ex, wil, dProducts, rProducts] = await Promise.all([
+    const inShop = `(s.sold_at at time zone '${TZ}')::date between $1::date and $2::date`;
+    const [d, dItems, r, rItems, ex, wil, dProducts, rProducts, shop, shopProducts] = await Promise.all([
       db.query<{ n: number; sales: number; shipping: number; delivery: number; card: number }>(
         `select count(*)::int as n, coalesce(sum(o.subtotal - o.discount_total), 0)::int as sales, coalesce(sum(o.shipping_fee), 0)::int as shipping,
                 coalesce(sum(o.delivery_cost), 0)::int as delivery, coalesce(sum(o.total) filter (where o.payment_method = 'chargily'), 0)::int as card
@@ -228,6 +238,14 @@ adminProfitRoutes.openapi(
            from public.order_items i join public.orders o on o.id = i.order_id
            left join public.product_variants v on v.id = i.variant_id left join public.products p on p.id = v.product_id
           where ${returned} group by 1`, [...p, settings.returnFee]),
+      db.query<{ n: number; units: number; sales: number; cost: number; missing: number }>(
+        `select count(*)::int as n, coalesce(sum(s.quantity), 0)::int as units, coalesce(sum(s.total), 0)::int as sales,
+                coalesce(sum(coalesce(s.unit_cost, 0) * s.quantity), 0)::int as cost, count(*) filter (where s.unit_cost is null)::int as missing
+           from public.store_sales s where ${inShop}`, p),
+      db.query<{ key: string; name: unknown; units: number; sales: number; cost: number }>(
+        `select coalesce(s.product_id::text, s.product_name->>'ar') as key, max(s.product_name::text)::jsonb as name, sum(s.quantity)::int as units,
+                sum(s.total)::int as sales, sum(coalesce(s.unit_cost, 0) * s.quantity)::int as cost
+           from public.store_sales s where ${inShop} group by 1`, p),
     ]);
 
     const dr = d[0]!;
@@ -238,7 +256,8 @@ adminProfitRoutes.openapi(
     const deliveryLoss = Number(r[0]!.delivery);
     const expensesTotal = ex.reduce((n, e) => n + Number(e.amount), 0);
     const productCost = Number(dItems[0]!.cost);
-    const net = Number(dr.sales) + Number(dr.shipping) - productCost - Number(dr.delivery) - cardFees - deliveryLoss - returnFees - lostGoods - expensesTotal;
+    const sh = shop[0]!;
+    const net = Number(sh.sales) - Number(sh.cost) + Number(dr.sales) + Number(dr.shipping) - productCost - Number(dr.delivery) - cardFees - deliveryLoss - returnFees - lostGoods - expensesTotal;
     const parcels = Number(dr.n) + returnedCount;
 
     // Profit per product: the return cost of a returned parcel stays with its products, even when they are resold in another order.
@@ -249,6 +268,12 @@ adminProfitRoutes.openapi(
       return e;
     };
     for (const x of dProducts) Object.assign(entry(x.key, x.name, x.fallback), { sold: Number(x.units), sales: Number(x.sales), cost: Number(x.cost), delivery: Number(x.delivery), shipping: Number(x.shipping) });
+    for (const x of shopProducts) {
+      const e = entry(x.key, x.name, "");
+      e.sold += Number(x.units);
+      e.sales += Number(x.sales);
+      e.cost += Number(x.cost);
+    }
     for (const x of rProducts) {
       const e = entry(x.key, x.name, x.fallback);
       e.returned = Number(x.units);
@@ -273,6 +298,7 @@ adminProfitRoutes.openapi(
         to: range.t,
         delivered: { orders: Number(dr.n), sales: Number(dr.sales), shippingCollected: Number(dr.shipping), productCost, deliveryCost: Number(dr.delivery), cardFees },
         returned: { orders: returnedCount, deliveryLoss, returnFees, lostGoods },
+        inStore: { entries: Number(sh.n), units: Number(sh.units), sales: Number(sh.sales), productCost: Number(sh.cost), itemsWithoutCost: Number(sh.missing) },
         expenses: { total: expensesTotal, byCategory: ex.map((e) => ({ category: e.category, amount: Number(e.amount) })) },
         netProfit: net,
         returnRatePercent: parcels ? Math.round((returnedCount / parcels) * 100) : 0,
