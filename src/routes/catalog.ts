@@ -5,6 +5,7 @@ import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LocaleQuery, pick, pickOrNull } from "../lib/i18n.js";
 import { imageUrl } from "../lib/media.js";
 import type { AppEnv } from "../lib/types.js";
+import { AUDIENCES, audiencesFor, DEPARTMENTS } from "../lib/audience.js";
 
 // ---------------------------------------------------------------------------
 // Schemas (names are what the front-ends get in their generated types)
@@ -47,6 +48,10 @@ const VariantSchema = z
 
 const ProductSchema = ProductSummarySchema.extend({
   description: z.string(),
+  /** Who the product is for (the department its breadcrumb starts with): women / men / unisex (both) / boys / girls / kids (boys + girls). */
+  audience: z.enum(AUDIENCES),
+  /** The product's category and the categories above it, top first (Vestes > Doudounes): the breadcrumb. */
+  categoryPath: z.array(CategorySchema),
   /** `color` links a photo to a color name: tapping that color shows its photos (null = shown for every color). */
   images: z.array(ImageSchema.extend({ color: z.string().nullable() })),
   sizes: z.array(z.string()),
@@ -267,10 +272,10 @@ catalogRoutes.openapi(
 const ListQuery = z.object({
   locale: LocaleQuery,
   q: z.string().trim().max(100).optional().openapi({ description: "Search in product names (any language)" }),
-  category: z.string().optional().openapi({ description: "Category slug" }),
+  category: z.string().optional().openapi({ description: "Category slug (its sub-categories are included)" }),
   brand: z.string().optional().openapi({ description: "Brand slug: only this brand's products" }),
   size: z.string().max(10).optional(),
-  audience: z.enum(["women", "men"]).optional().openapi({ description: "Products for women (or men); unisex products appear in both" }),
+  audience: z.enum(DEPARTMENTS).optional().openapi({ description: "Department: women / men (unisex products appear in both), kids (boys + girls + kids), boys or girls (kids products appear in both)" }),
   color: z.string().max(40).optional(),
   minPrice: z.coerce.number().int().min(0).optional(),
   maxPrice: z.coerce.number().int().min(0).optional(),
@@ -278,6 +283,11 @@ const ListQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(48),
   offset: z.coerce.number().int().min(0).default(0),
 });
+
+/** Ids of a category (by slug) and all its sub-categories. */
+const SUBTREE = (slugParam: string) =>
+  `with recursive sub as (select id from public.categories where slug = ${slugParam}
+     union all select k.id from public.categories k join sub on k.parent_id = sub.id) select id from sub`;
 
 type ListFilters = Pick<z.infer<typeof ListQuery>, "q" | "category" | "brand" | "size" | "color" | "minPrice" | "maxPrice" | "audience">;
 
@@ -288,8 +298,8 @@ function listWhere(q: ListFilters, skip: Array<keyof ListFilters> = []) {
   const add = (v: unknown) => (params.push(v), `$${params.length}`);
   const use = (k: keyof ListFilters) => !skip.includes(k);
 
-  if (q.audience) where.push(`p.audience in ('unisex', ${add(q.audience)})`);
-  if (q.category && use("category")) where.push(`c.slug = ${add(q.category)}`);
+  if (q.audience) where.push(`p.audience = any(${add(audiencesFor(q.audience))}::text[])`);
+  if (q.category && use("category")) where.push(`p.category_id in (${SUBTREE(add(q.category))})`);
   if (q.brand && use("brand")) where.push(`b.slug = ${add(q.brand)}`);
   if (q.q && use("q")) {
     const like = add(`%${q.q.replace(/[\\%_]/g, "\\$&")}%`);
@@ -406,13 +416,19 @@ catalogRoutes.openapi(
     const { slug } = c.req.valid("param");
     const { locale } = c.req.valid("query");
     const db = c.get("db");
-    const row = (await db.query<SummaryRow & { description: unknown }>(`${SUMMARY_SQL.replace("select p.id,", "select p.description, p.id,")} where p.slug = $1 and p.is_published`, [slug]))[0];
+    const row = (await db.query<SummaryRow & { description: unknown; audience: (typeof AUDIENCES)[number]; category_id: string }>(`${SUMMARY_SQL.replace("select p.id,", "select p.description, p.audience, p.category_id, p.id,")} where p.slug = $1 and p.is_published`, [slug]))[0];
     if (!row) throw new ApiError(404, "not_found", "Product not found");
-    const [images, variants] = await Promise.all([
+    const [images, variants, path] = await Promise.all([
       db.query<{ path: string; alt: unknown; color: string | null }>(`select path, alt, color from public.product_images where product_id = $1 order by sort_order, id`, [row.id]),
       db.query<{ id: string; size: string; color: string; color_hex: string | null; stock: number; price: number; compare_at_price: number | null }>(
         `select v.id, v.size, v.color, v.color_hex, v.stock, v.price, v.compare_at_price from public.product_variants v where v.product_id = $1 order by ${SIZE_RANK}, v.color`,
         [row.id],
+      ),
+      db.query<{ slug: string; name: unknown }>(
+        `with recursive up as (select id, parent_id, slug, name, 0 as lvl from public.categories where id = $1
+           union all select k.id, k.parent_id, k.slug, k.name, up.lvl + 1 from public.categories k join up on k.id = up.parent_id where up.lvl < 10)
+         select slug, name from up order by lvl desc`,
+        [row.category_id],
       ),
     ]);
     const summary = toSummary(row, locale);
@@ -421,6 +437,8 @@ catalogRoutes.openapi(
       {
         ...summary,
         description: pick(row.description, locale),
+        audience: row.audience,
+        categoryPath: path.map((r) => ({ slug: r.slug, name: pick(r.name, locale) })),
         images: imgs.length ? imgs : [{ ...summary.image, color: null }],
         sizes: [...new Set(variants.map((v) => v.size))],
         variants: variants.map((v) => ({
@@ -486,6 +504,68 @@ catalogRoutes.openapi(
         where c.is_active group by c.id order by c.sort_order, c.slug`,
     );
     return c.json(rows.map((r) => ({ slug: r.slug, name: pick(r.name, locale), image: r.image_path ? { url: imageUrl(r.image_path) ?? "", alt: pick(r.name, locale) } : null, productCount: Number(r.n) })), 200);
+  },
+);
+
+const CategoryNodeSchema = z
+  .object({
+    slug: z.string(),
+    name: z.string(),
+    /** null for a top-level category. */
+    parentSlug: z.string().nullable(),
+    /** 0 = top level, 1 = its sub-categories… */
+    depth: z.number().int(),
+    /** Published products in this category and its sub-categories (for the department asked). */
+    productCount: z.number().int(),
+    image: orNull(ImageSchema),
+  })
+  .openapi("CategoryNode");
+
+catalogRoutes.openapi(
+  createRoute({
+    method: "get",
+    path: "/catalog/category-tree",
+    tags: ["Catalog"],
+    summary: "The category tree of a department (or the whole shop), in tree order: each category right before its sub-categories. Categories without a published product there (counting their sub-categories) are left out, so are hidden ones and everything under them.",
+    request: { query: z.object({ locale: LocaleQuery, audience: z.enum(DEPARTMENTS).optional() }) },
+    responses: { 200: json(z.array(CategoryNodeSchema), "OK") },
+  }),
+  async (c) => {
+    const { locale, audience } = c.req.valid("query");
+    const db = c.get("db");
+    const [cats, counts] = await Promise.all([
+      db.query<{ id: string; parent_id: string | null; slug: string; name: unknown; image_path: string | null; is_active: boolean }>(
+        `select id, parent_id, slug, name, image_path, is_active from public.categories order by sort_order, created_at, id`,
+      ),
+      db.query<{ category_id: string; n: number }>(
+        `select p.category_id, count(*)::int as n from public.products p
+          where p.is_published ${audience ? "and p.audience = any($1::text[])" : ""} group by p.category_id`,
+        audience ? [audiencesFor(audience)] : [],
+      ),
+    ]);
+    const own = new Map(counts.map((r) => [r.category_id, Number(r.n)]));
+    const ids = new Set(cats.map((r) => r.id));
+    const kids = new Map<string | null, typeof cats>();
+    for (const r of cats) {
+      const parent = r.parent_id && ids.has(r.parent_id) ? r.parent_id : null;
+      kids.set(parent, [...(kids.get(parent) ?? []), r]);
+    }
+    const out: z.infer<typeof CategoryNodeSchema>[] = [];
+    const walk = (parent: string | null, parentSlug: string | null, depth: number): number => {
+      let sum = 0;
+      for (const r of kids.get(parent) ?? []) {
+        if (!r.is_active || depth > 10) continue;
+        const at = out.length;
+        out.push({ slug: r.slug, name: pick(r.name, locale), parentSlug, depth, productCount: 0, image: r.image_path ? { url: imageUrl(r.image_path) ?? "", alt: pick(r.name, locale) } : null });
+        const n = (own.get(r.id) ?? 0) + walk(r.id, r.slug, depth + 1);
+        if (n === 0) out.splice(at); // nothing to show under it: drop it (and its empty sub-categories)
+        else out[at]!.productCount = n;
+        sum += n;
+      }
+      return sum;
+    };
+    walk(null, null, 0);
+    return c.json(out, 200);
   },
 );
 

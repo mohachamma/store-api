@@ -56,7 +56,7 @@ describe("products for women", () => {
     expect(f.categories.reduce((n: number, c: { count: number }) => n + c.count, 0)).toBe(list.length);
     const sized = (await api("GET", "/catalog/products?audience=women&size=M&limit=100")).body;
     expect((await api("GET", "/catalog/filters?audience=women&size=M")).body.total).toBe(sized.length);
-    expect((await api("GET", "/catalog/products?audience=kids")).status).toBe(422);
+    expect((await api("GET", "/catalog/products?audience=teens")).status).toBe(422);
   });
 });
 
@@ -100,7 +100,7 @@ describe("choosing who a product is for (dashboard)", () => {
     const r = await admin("POST", "/admin/products/audience", { ids, audience: "women" });
     expect(r.body).toEqual({ updated: 2 });
     expect(slugs((await api("GET", "/catalog/products?audience=women&limit=100")).body)).toEqual(expect.arrayContaining(["charcoal-overcoat", "henley-pullover"]));
-    expect((await admin("POST", "/admin/products/audience", { ids, audience: "kids" })).status).toBe(422);
+    expect((await admin("POST", "/admin/products/audience", { ids, audience: "teens" })).status).toBe(422);
     expect((await api("POST", "/admin/products/audience", { ids, audience: "men" })).status).toBe(401);
   });
 });
