@@ -5,6 +5,7 @@ import { imageUrl, toStoredPath } from "../lib/media.js";
 import { moveRow } from "../lib/reorder.js";
 import { slugify, slugSource, uniqueSlug } from "../lib/slug.js";
 import type { AppEnv } from "../lib/types.js";
+import { AUDIENCES, type Audience } from "../lib/audience.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
 const body = <T extends z.ZodTypeAny>(schema: T) => ({ required: true, content: { "application/json": { schema } } });
@@ -22,32 +23,103 @@ export const adminCatalogRoutes = new OpenAPIHono<AppEnv>();
 // Categories
 // ---------------------------------------------------------------------------
 const AdminCategory = z
-  .object({ id: z.string().uuid(), slug: z.string(), name: OptionalI18nSchema, imageUrl: z.string().nullable(), isActive: z.boolean(), productCount: z.number().int() })
+  .object({
+    id: z.string().uuid(),
+    slug: z.string(),
+    name: OptionalI18nSchema,
+    imageUrl: z.string().nullable(),
+    isActive: z.boolean(),
+    productCount: z.number().int(),
+    /** The category it sits under (null = top level), e.g. Doudounes under Vestes. */
+    parentId: z.string().uuid().nullable(),
+    /** 0 for a top-level category, 1 for its sub-categories… The list is in tree order (each category right before its sub-categories). */
+    depth: z.number().int(),
+  })
   .openapi("AdminCategory");
-const CategoryInput = z.object({ name: I18nSchema, imageUrl: NullableImage.default(null), isActive: z.boolean().default(true) }).openapi("CategoryInput");
-type CatRow = { id: string; slug: string; name: unknown; image_path: string | null; is_active: boolean; n: number };
-const catOut = (r: CatRow) => ({ id: r.id, slug: r.slug, name: full(r.name), imageUrl: imageUrl(r.image_path), isActive: r.is_active, productCount: Number(r.n) });
-const CAT_SELECT = `select c.id, c.slug, c.name, c.image_path, c.is_active, (select count(*)::int from public.products p where p.category_id = c.id) as n from public.categories c`;
+const CategoryInput = z
+  .object({
+    name: I18nSchema,
+    imageUrl: NullableImage.default(null),
+    isActive: z.boolean().default(true),
+    /** null = top level; omitted on an edit = unchanged. */
+    parentId: z.string().uuid().nullable().optional(),
+  })
+  .openapi("CategoryInput");
+type CatRow = { id: string; slug: string; name: unknown; image_path: string | null; is_active: boolean; n: number; parent_id: string | null; sort_order: number; created_at: string };
+const CAT_SELECT = `select c.id, c.slug, c.name, c.image_path, c.is_active, c.parent_id, c.sort_order, c.created_at, (select count(*)::int from public.products p where p.category_id = c.id) as n from public.categories c`;
+const MAX_DEPTH = 3; // Vestes (0) > Doudounes (1) > … (2) > … (3)
+
+/** Categories in tree order with their depth. */
+function treeOrder(rows: CatRow[]) {
+  const kids = new Map<string | null, CatRow[]>();
+  const ids = new Set(rows.map((r) => r.id));
+  for (const r of rows) {
+    const parent = r.parent_id && ids.has(r.parent_id) ? r.parent_id : null;
+    kids.set(parent, [...(kids.get(parent) ?? []), r]);
+  }
+  const out: Array<CatRow & { depth: number }> = [];
+  const walk = (parent: string | null, depth: number) => {
+    for (const r of kids.get(parent) ?? []) {
+      out.push({ ...r, depth });
+      walk(r.id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  return out;
+}
+const catOut = (r: CatRow & { depth: number }) => ({ id: r.id, slug: r.slug, name: full(r.name), imageUrl: imageUrl(r.image_path), isActive: r.is_active, productCount: Number(r.n), parentId: r.parent_id, depth: r.depth });
+async function allCategories(q: import("../lib/db.js").Query) {
+  return treeOrder(await q.query<CatRow>(`${CAT_SELECT} order by c.sort_order, c.created_at, c.id`));
+}
+async function oneCategory(q: import("../lib/db.js").Query, id: string) {
+  const r = (await allCategories(q)).find((x) => x.id === id);
+  if (!r) throw new ApiError(404, "not_found", "Category not found");
+  return catOut(r);
+}
+
+/** Refuses a parent that does not exist, that is the category itself or one of its sub-categories, or that makes the tree too deep. */
+async function checkParent(q: import("../lib/db.js").Query, id: string | null, parentId: string | null) {
+  if (!parentId) return;
+  const rows = await q.query<{ id: string; parent_id: string | null }>(`select id, parent_id from public.categories`);
+  const parentOf = new Map(rows.map((r) => [r.id, r.parent_id]));
+  if (!parentOf.has(parentId)) throw new ApiError(422, "unknown_parent", "The parent category does not exist");
+  // depth of the parent, and refuse cycles
+  let depth = 0;
+  for (let cur: string | null = parentId; cur; cur = parentOf.get(cur) ?? null) {
+    if (cur === id) throw new ApiError(422, "category_cycle", "A category cannot be placed under itself or one of its sub-categories");
+    if (++depth > 20) break;
+  }
+  // height of the subtree being moved
+  let height = 0;
+  if (id) {
+    const childrenOf = new Map<string, string[]>();
+    for (const r of rows) if (r.parent_id) childrenOf.set(r.parent_id, [...(childrenOf.get(r.parent_id) ?? []), r.id]);
+    const h = (n: string): number => Math.max(0, ...(childrenOf.get(n) ?? []).map((k) => 1 + h(k)));
+    height = h(id);
+  }
+  if (depth + height > MAX_DEPTH) throw new ApiError(422, "category_too_deep", `At most ${MAX_DEPTH + 1} levels of categories`);
+}
 
 adminCatalogRoutes.openapi(
-  createRoute({ method: "get", path: "/admin/categories", tags: ["Admin"], security, summary: "All categories (including hidden) in display order", responses: { 200: json(z.array(AdminCategory), "OK"), ...errors } }),
-  async (c) => c.json((await c.get("db").query<CatRow>(`${CAT_SELECT} order by c.sort_order, c.created_at, c.id`)).map(catOut), 200),
+  createRoute({ method: "get", path: "/admin/categories", tags: ["Admin"], security, summary: "All categories (including hidden) in tree order: each category comes right before its sub-categories", responses: { 200: json(z.array(AdminCategory), "OK"), ...errors } }),
+  async (c) => c.json((await allCategories(c.get("db"))).map(catOut), 200),
 );
 adminCatalogRoutes.openapi(
-  createRoute({ method: "post", path: "/admin/categories", tags: ["Admin"], security, summary: "Add a category (appended at the end)", request: { body: body(CategoryInput) }, responses: { 200: json(AdminCategory, "Created"), ...errors } }),
+  createRoute({ method: "post", path: "/admin/categories", tags: ["Admin"], security, summary: "Add a category (appended at the end of its parent's sub-categories)", request: { body: body(CategoryInput) }, responses: { 200: json(AdminCategory, "Created"), ...errors } }),
   async (c) => {
     const b = c.req.valid("json");
     const db = c.get("db");
     const id = await db.tx(async (q) => {
+      await checkParent(q, null, b.parentId ?? null);
       const slug = await uniqueSlug(q, "categories", slugify(slugSource(b.name), "category"));
       const r = await q.query<{ id: string }>(
-        `insert into public.categories (slug, name, image_path, is_active, sort_order)
-         values ($1, $2::jsonb, $3, $4, coalesce((select max(sort_order) + 1 from public.categories), 0)) returning id`,
-        [slug, toJson(b.name), toStoredPath(b.imageUrl), b.isActive],
+        `insert into public.categories (slug, name, image_path, is_active, parent_id, sort_order)
+         values ($1, $2::jsonb, $3, $4, $5, coalesce((select max(sort_order) + 1 from public.categories), 0)) returning id`,
+        [slug, toJson(b.name), toStoredPath(b.imageUrl), b.isActive, b.parentId ?? null],
       );
       return r[0]!.id;
     });
-    return c.json(catOut((await db.query<CatRow>(`${CAT_SELECT} where c.id = $1`, [id]))[0]!), 200);
+    return c.json(await oneCategory(db, id), 200);
   },
 );
 adminCatalogRoutes.openapi(
@@ -56,9 +128,18 @@ adminCatalogRoutes.openapi(
     const { id } = c.req.valid("param");
     const b = c.req.valid("json");
     const db = c.get("db");
-    const r = await db.query(`update public.categories set name = $2::jsonb, image_path = $3, is_active = $4 where id = $1 returning id`, [id, toJson(b.name), toStoredPath(b.imageUrl), b.isActive]);
-    if (!r.length) throw new ApiError(404, "not_found", "Category not found");
-    return c.json(catOut((await db.query<CatRow>(`${CAT_SELECT} where c.id = $1`, [id]))[0]!), 200);
+    await db.tx(async (q) => {
+      if (!(await q.query(`select 1 from public.categories where id = $1 for update`, [id])).length) throw new ApiError(404, "not_found", "Category not found");
+      if (b.parentId !== undefined) await checkParent(q, id, b.parentId);
+      await q.query(
+        `update public.categories set name = $2::jsonb, image_path = $3, is_active = $4,
+                parent_id = case when $5::boolean then $6::uuid else parent_id end,
+                sort_order = case when $5::boolean and parent_id is distinct from $6::uuid then coalesce((select max(sort_order) + 1 from public.categories), 0) else sort_order end
+          where id = $1`,
+        [id, toJson(b.name), toStoredPath(b.imageUrl), b.isActive, b.parentId !== undefined, b.parentId ?? null],
+      );
+    });
+    return c.json(await oneCategory(db, id), 200);
   },
 );
 adminCatalogRoutes.openapi(
@@ -68,13 +149,14 @@ adminCatalogRoutes.openapi(
     const db = c.get("db");
     const n = (await db.query<{ n: number }>(`select count(*)::int as n from public.products where category_id = $1`, [id]))[0]?.n ?? 0;
     if (Number(n) > 0) throw new ApiError(409, "category_not_empty", "Move or delete the category's products first");
+    if ((await db.query(`select 1 from public.categories where parent_id = $1 limit 1`, [id])).length) throw new ApiError(409, "category_has_children", "Move or delete its sub-categories first");
     const r = await db.query(`delete from public.categories where id = $1 returning id`, [id]);
     if (!r.length) throw new ApiError(404, "not_found", "Category not found");
     return c.json({ ok: true as const }, 200);
   },
 );
 adminCatalogRoutes.openapi(
-  createRoute({ method: "post", path: "/admin/categories/{id}/move", tags: ["Admin"], security, summary: "Move a category one step earlier (-1) or later (+1)", request: { params: Id, body: body(z.object({ direction: z.union([z.literal(-1), z.literal(1)]) })) }, responses: { 200: json(Ok, "Moved"), ...errors } }),
+  createRoute({ method: "post", path: "/admin/categories/{id}/move", tags: ["Admin"], security, summary: "Move a category one step earlier (-1) or later (+1) among its sister categories", request: { params: Id, body: body(z.object({ direction: z.union([z.literal(-1), z.literal(1)]) })) }, responses: { 200: json(Ok, "Moved"), ...errors } }),
   async (c) => {
     await moveRow(c.get("db"), "categories", c.req.valid("param").id, c.req.valid("json").direction);
     return c.json({ ok: true as const }, 200);
@@ -176,8 +258,8 @@ const ProductInput = z
     brandId: z.string().uuid().nullable().default(null),
     isPublished: z.boolean().default(false),
     isNew: z.boolean().default(false),
-    /** Who the product is for: the Women's page shows "women" and "unisex" products. */
-    audience: z.enum(["women", "men", "unisex"]).default("unisex"),
+    /** Who the product is for: the Women's page shows "women" and "unisex", the kids pages "boys" / "girls" and "kids" (both). */
+    audience: z.enum(AUDIENCES).default("unisex"),
     /** Image URLs in display order (the first one is the cover). */
     images: z.array(ImageRef).max(10).default([]),
     /** Optional, same length and order as `images`: the color name each photo belongs to (null = every color). */
@@ -206,7 +288,7 @@ const ProductDetail = z
     brandId: z.string().uuid().nullable(),
     isPublished: z.boolean(),
     isNew: z.boolean(),
-    audience: z.enum(["women", "men", "unisex"]),
+    audience: z.enum(AUDIENCES),
     images: z.array(z.object({ url: z.string(), color: z.string().nullable() })),
     variants: z.array(z.object({ id: z.string().uuid(), size: z.string(), color: z.string(), colorHex: z.string().nullable(), sku: z.string().nullable(), stock: z.number().int(), price: z.number().int(), compareAtPrice: z.number().int().nullable(), costPrice: z.number().int().nullable() })),
   })
@@ -220,7 +302,7 @@ const ProductRow = z
     categoryName: z.string(),
     isPublished: z.boolean(),
     isNew: z.boolean(),
-    audience: z.enum(["women", "men", "unisex"]),
+    audience: z.enum(AUDIENCES),
     /** Cheapest variant price (null while there is no variant). */
     price: z.number().int().nullable(),
     compareAtPrice: z.number().int().nullable(),
@@ -233,7 +315,7 @@ const ProductRow = z
   .openapi("AdminProductRow");
 
 async function loadProduct(q: import("../lib/db.js").Query, id: string) {
-  const p = (await q.query<{ id: string; slug: string; name: unknown; description: unknown; category_id: string; brand_id: string | null; is_published: boolean; is_new: boolean; audience: "women" | "men" | "unisex" }>(
+  const p = (await q.query<{ id: string; slug: string; name: unknown; description: unknown; category_id: string; brand_id: string | null; is_published: boolean; is_new: boolean; audience: Audience }>(
     `select id, slug, name, description, category_id, brand_id, is_published, is_new, audience from public.products where id = $1`, [id]))[0];
   if (!p) throw new ApiError(404, "not_found", "Product not found");
   const [images, variants] = await Promise.all([
@@ -294,7 +376,7 @@ async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: 
 adminCatalogRoutes.openapi(
   createRoute({
     method: "get", path: "/admin/products", tags: ["Admin"], security, summary: "Products (published and drafts) with search and filters",
-    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), categoryId: z.string().uuid().optional(), status: z.enum(["published", "draft"]).optional(), audience: z.enum(["women", "men", "unisex"]).optional(), limit: z.coerce.number().int().min(1).max(100).default(30), offset: z.coerce.number().int().min(0).default(0) }) },
+    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), categoryId: z.string().uuid().optional(), status: z.enum(["published", "draft"]).optional(), audience: z.enum(AUDIENCES).optional(), limit: z.coerce.number().int().min(1).max(100).default(30), offset: z.coerce.number().int().min(0).default(0) }) },
     responses: { 200: json(z.object({ items: z.array(ProductRow), total: z.number().int() }).openapi("AdminProductList"), "OK"), ...errors },
   }),
   async (c) => {
@@ -312,7 +394,7 @@ adminCatalogRoutes.openapi(
     const w = where.length ? `where ${where.join(" and ")}` : "";
     const db = c.get("db");
     const [rows, count] = await Promise.all([
-      db.query<{ id: string; slug: string; name: unknown; cat: unknown; is_published: boolean; is_new: boolean; audience: "women" | "men" | "unisex"; price: number | null; compare: number | null; stock: number; n: number; path: string | null; sold_out: { color: string; size: string }[] }>(
+      db.query<{ id: string; slug: string; name: unknown; cat: unknown; is_published: boolean; is_new: boolean; audience: Audience; price: number | null; compare: number | null; stock: number; n: number; path: string | null; sold_out: { color: string; size: string }[] }>(
         `select p.id, p.slug, p.name, c.name as cat, p.is_published, p.is_new, p.audience, mv.price, mv.compare_at_price as compare,
                 (select coalesce(sum(v.stock), 0)::int from public.product_variants v where v.product_id = p.id) as stock,
                 (select count(*)::int from public.product_variants v where v.product_id = p.id) as n,
@@ -351,8 +433,8 @@ adminCatalogRoutes.openapi(
 );
 adminCatalogRoutes.openapi(
   createRoute({
-    method: "post", path: "/admin/products/audience", tags: ["Admin"], security, summary: "Set who several products are for (women / men / unisex) at once",
-    request: { body: body(z.object({ ids: z.array(z.string().uuid()).min(1).max(200), audience: z.enum(["women", "men", "unisex"]) })) },
+    method: "post", path: "/admin/products/audience", tags: ["Admin"], security, summary: "Set who several products are for (women / men / unisex / boys / girls / kids) at once",
+    request: { body: body(z.object({ ids: z.array(z.string().uuid()).min(1).max(200), audience: z.enum(AUDIENCES) })) },
     responses: { 200: json(z.object({ updated: z.number().int() }), "OK"), ...errors },
   }),
   async (c) => {
