@@ -115,47 +115,94 @@ adminHomeRoutes.openapi(
 
 // ---------------------------------------------------------------------------
 // Looks: outfit photos shown as a row on the home page (all published looks) and on their collection's page.
-// Tapping a look opens its first product.
+// Tapping a look opens its "shop the look" sheet. A look may give a bundle discount (percent) when the cart
+// holds every piece of it; with one piece missing, normal prices apply (computed in src/lib/orders.ts).
 // ---------------------------------------------------------------------------
 const AdminLook = z
-  .object({ id: z.string().uuid(), imageUrl: z.string(), alt: OptionalI18nSchema, collectionId: z.string().uuid().nullable(), productIds: z.array(z.string().uuid()), isPublished: z.boolean() })
+  .object({
+    id: z.string().uuid(),
+    imageUrl: z.string(),
+    alt: OptionalI18nSchema,
+    /** Name shown on the look sheet (empty = no name). */
+    name: OptionalI18nSchema,
+    /** Percent off the pieces when the whole look is bought (null = no bundle price). */
+    discountPercent: z.number().int().nullable(),
+    collectionId: z.string().uuid().nullable(),
+    productIds: z.array(z.string().uuid()),
+    /** Color of each piece as worn in the photo (same order as productIds; null = not set). */
+    productColors: z.array(z.string().nullable()),
+    /** Sum of the pieces' lowest prices (published pieces only), to show the bundle price and saving. */
+    piecesTotal: z.number().int(),
+    isPublished: z.boolean(),
+  })
   .openapi("AdminLook");
 const LookInput = z
   .object({
     imageUrl: z.string().min(1).max(1000).refine((v) => !v.startsWith("data:"), "Inline images are not allowed; upload the file"),
     alt: OptionalI18nSchema.default({ ar: "", fr: "", en: "" }),
+    /** Omitted on PUT = unchanged. */
+    name: OptionalI18nSchema.optional(),
+    /** 1–90, or null for no bundle price. Omitted on PUT = unchanged. */
+    discountPercent: z.number().int().min(1).max(90).nullable().optional(),
     collectionId: z.string().uuid().nullable().default(null),
     productIds: z.array(z.string().uuid()).max(12).default([]),
+    /** Optional color per piece, same order as productIds (replaced together with the products). */
+    productColors: z.array(z.string().trim().max(40).nullable()).max(12).optional(),
     isPublished: z.boolean().default(true),
   })
+  .superRefine((o, ctx) => { if (o.name && needsArabic(o.name)) ctx.addIssue({ code: "custom", path: ["name", "ar"], message: "Arabic text is required when another language is filled" }); })
   .openapi("LookInput");
-type LookRow = { id: string; image_path: string; alt: unknown; collection_id: string | null; is_published: boolean; product_ids: string[] | null };
-const LOOK_SELECT = `select l.id, l.image_path, l.alt, l.collection_id, l.is_published,
-         (select array_agg(lp.product_id order by lp.sort_order) from public.look_products lp where lp.look_id = l.id) as product_ids
+type LookRow = { id: string; image_path: string; alt: unknown; name: unknown; discount_percent: number | null; collection_id: string | null; is_published: boolean; product_ids: string[] | null; product_colors: (string | null)[] | null; pieces_total: number | null };
+const LOOK_SELECT = `select l.id, l.image_path, l.alt, l.name, l.discount_percent, l.collection_id, l.is_published,
+         (select array_agg(lp.product_id order by lp.sort_order) from public.look_products lp where lp.look_id = l.id) as product_ids,
+         (select array_agg(lp.color order by lp.sort_order) from public.look_products lp where lp.look_id = l.id) as product_colors,
+         (select sum(m.price)::int from public.look_products lp join public.products p on p.id = lp.product_id and p.is_published
+            cross join lateral (select min(v.price) as price from public.product_variants v where v.product_id = p.id) m
+           where lp.look_id = l.id) as pieces_total
     from public.looks l`;
-const lookOut = (r: LookRow) => ({ id: r.id, imageUrl: imageUrl(r.image_path)!, alt: full(r.alt), collectionId: r.collection_id, productIds: r.product_ids ?? [], isPublished: r.is_published });
+const lookOut = (r: LookRow) => ({
+  id: r.id,
+  imageUrl: imageUrl(r.image_path)!,
+  alt: full(r.alt),
+  name: full(r.name),
+  discountPercent: r.discount_percent === null ? null : Number(r.discount_percent),
+  collectionId: r.collection_id,
+  productIds: r.product_ids ?? [],
+  productColors: (r.product_ids ?? []).map((_, i) => r.product_colors?.[i] ?? null),
+  piecesTotal: Number(r.pieces_total ?? 0),
+  isPublished: r.is_published,
+});
 
 const saveLook = (db: Db, id: string | null, b: z.infer<typeof LookInput>) =>
   db.tx(async (q) => {
     if (b.collectionId && !(await q.query(`select 1 from public.collections where id = $1`, [b.collectionId])).length) throw new ApiError(422, "unknown_collection", "The collection does not exist");
     const alt = toJson(b.alt);
+    const name = b.name === undefined ? undefined : toJson(b.name);
     let lid = id;
     if (lid) {
       const r = await q.query(`update public.looks set image_path = $2, alt = $3::jsonb, collection_id = $4, is_published = $5 where id = $1 returning id`, [lid, toStoredPath(b.imageUrl), alt, b.collectionId, b.isPublished]);
       if (!r.length) throw new ApiError(404, "not_found", "Look not found");
+      if (name !== undefined) await q.query(`update public.looks set name = $2::jsonb where id = $1`, [lid, name]);
+      if (b.discountPercent !== undefined) await q.query(`update public.looks set discount_percent = $2 where id = $1`, [lid, b.discountPercent]);
     } else {
       lid = (await q.query<{ id: string }>(
-        `insert into public.looks (image_path, alt, collection_id, is_published, sort_order)
-         values ($1, $2::jsonb, $3, $4, (select coalesce(max(sort_order), 0) + 1 from public.looks)) returning id`,
-        [toStoredPath(b.imageUrl), alt, b.collectionId, b.isPublished],
+        `insert into public.looks (image_path, alt, collection_id, is_published, name, discount_percent, sort_order)
+         values ($1, $2::jsonb, $3, $4, $5::jsonb, $6, (select coalesce(max(sort_order), 0) + 1 from public.looks)) returning id`,
+        [toStoredPath(b.imageUrl), alt, b.collectionId, b.isPublished, name ?? null, b.discountPercent ?? null],
       ))[0]!.id;
     }
     await q.query(`delete from public.look_products where look_id = $1`, [lid]);
-    const ids = [...new Set(b.productIds)];
+    const colorOf = new Map<string, string | null>();
+    b.productIds.forEach((pid, i) => { if (!colorOf.has(pid)) colorOf.set(pid, b.productColors?.[i]?.trim() || null); });
+    const ids = [...colorOf.keys()];
     if (ids.length) {
       const ok = await q.query(`select id from public.products where id = any($1::uuid[])`, [ids]);
       if (ok.length !== ids.length) throw new ApiError(422, "unknown_product", "One of the products does not exist");
-      await q.query(`insert into public.look_products (look_id, product_id, sort_order) select $1, x.id, x.ord - 1 from unnest($2::uuid[]) with ordinality as x(id, ord)`, [lid, ids]);
+      await q.query(
+        `insert into public.look_products (look_id, product_id, sort_order, color)
+         select $1, x.id, x.ord - 1, ($3::text[])[x.ord] from unnest($2::uuid[]) with ordinality as x(id, ord)`,
+        [lid, ids, ids.map((i) => colorOf.get(i) ?? null)],
+      );
     }
     return (await q.query<LookRow>(`${LOOK_SELECT} where l.id = $1`, [lid]))[0]!;
   });
