@@ -58,7 +58,27 @@ const ProductSchema = ProductSummarySchema.extend({
   variants: z.array(VariantSchema),
 }).openapi("Product");
 
-const LookSchema = z.object({ id: z.string().uuid(), image: ImageSchema, productSlugs: z.array(z.string()) }).openapi("Look");
+const LookSchema = z
+  .object({
+    id: z.string().uuid(),
+    image: ImageSchema,
+    /** Look name (null = none). */
+    name: z.string().nullable(),
+    /** Percent off when every piece of the look is in the cart (null = no bundle price). */
+    discountPercent: z.number().int().nullable(),
+    productSlugs: z.array(z.string()),
+  })
+  .openapi("Look");
+const LookDetailSchema = z
+  .object({
+    id: z.string().uuid(),
+    image: ImageSchema,
+    name: z.string().nullable(),
+    discountPercent: z.number().int().nullable(),
+    /** The pieces in the owner's order (published only), each with its sizes/colors, and the color worn in the photo. */
+    items: z.array(ProductSummarySchema.extend({ variants: z.array(VariantSchema), lookColor: z.string().nullable() })),
+  })
+  .openapi("LookDetail");
 const CategoryRowSchema = z.object({ category: CategorySchema, products: z.array(ProductSummarySchema) }).openapi("CategoryRow");
 
 const BrandSchema = z
@@ -449,6 +469,62 @@ catalogRoutes.openapi(
           stock: Number(v.stock),
           price: Number(v.price),
           compareAtPrice: v.compare_at_price && Number(v.compare_at_price) > Number(v.price) ? Number(v.compare_at_price) : null,
+        })),
+      },
+      200,
+    );
+  },
+);
+
+catalogRoutes.openapi(
+  createRoute({
+    method: "get",
+    path: "/catalog/looks/{id}",
+    tags: ["Catalog"],
+    summary: "A look with its pieces (sizes, colors, stock) for the \"shop the look\" sheet",
+    request: { params: z.object({ id: z.string().uuid() }), query: Q },
+    responses: { 200: json(LookDetailSchema, "OK"), ...notFound },
+  }),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    const { locale } = c.req.valid("query");
+    const db = c.get("db");
+    const look = (await db.query<{ id: string; image_path: string; alt: unknown; name: unknown; discount_percent: number | null }>(
+      `select id, image_path, alt, name, discount_percent from public.looks where id = $1 and is_published`, [id]))[0];
+    if (!look) throw new ApiError(404, "not_found", "Look not found");
+    const rows = await db.query<SummaryRow & { look_color: string | null; look_sort: number }>(
+      `${SUMMARY_SQL.replace("select p.id,", "select lp.color as look_color, lp.sort_order as look_sort, p.id,").replace("from public.products p", "from public.look_products lp join public.products p on p.id = lp.product_id")}
+        where lp.look_id = $1 and p.is_published order by lp.sort_order, p.id`,
+      [id],
+    );
+    const variants = rows.length
+      ? await db.query<{ product_id: string; id: string; size: string; color: string; color_hex: string | null; stock: number; price: number; compare_at_price: number | null }>(
+          `select v.product_id, v.id, v.size, v.color, v.color_hex, v.stock, v.price, v.compare_at_price from public.product_variants v
+            where v.product_id = any($1::uuid[]) order by ${SIZE_RANK}, v.color`,
+          [rows.map((r) => r.id)],
+        )
+      : [];
+    const name = pickOrNull(look.name, locale);
+    return c.json(
+      {
+        id: look.id,
+        image: { url: imageUrl(look.image_path) ?? "", alt: pickOrNull(look.alt, locale) ?? name ?? "Look" },
+        name,
+        discountPercent: look.discount_percent === null ? null : Number(look.discount_percent),
+        items: rows.map((r) => ({
+          ...toSummary(r, locale),
+          lookColor: r.look_color,
+          variants: variants
+            .filter((v) => v.product_id === r.id)
+            .map((v) => ({
+              id: v.id,
+              size: v.size,
+              color: v.color,
+              colorHex: swatchHex(v.color, v.color_hex),
+              stock: Number(v.stock),
+              price: Number(v.price),
+              compareAtPrice: v.compare_at_price && Number(v.compare_at_price) > Number(v.price) ? Number(v.compare_at_price) : null,
+            })),
         })),
       },
       200,

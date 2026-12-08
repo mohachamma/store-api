@@ -22,7 +22,13 @@ const PricingInput = z.object({
   deliveryType: z.enum(["home", "desk"]),
   /** Optional promo code (case-insensitive). */
   discountCode: z.string().trim().max(32).nullish(),
+  /** Language of the look names in the answer (default ar). */
+  locale: LocaleQuery.optional(),
 });
+
+const LookBundleSchema = z
+  .object({ id: z.string().uuid(), name: z.string().nullable(), percent: z.number().int(), sets: z.number().int(), amount: z.number().int() })
+  .openapi("LookBundle");
 
 const QuoteSchema = z
   .object({
@@ -30,8 +36,15 @@ const QuoteSchema = z
     subtotal: z.number().int(),
     shippingFee: z.number().int(),
     freeShipping: z.boolean(),
+    /** Promo code + look discount. */
     discountTotal: z.number().int(),
+    /** Promo code discount (null when the look discount was bigger: the two are never combined). */
     discount: z.object({ code: z.string(), amount: z.number().int() }).nullable(),
+    /** Complete looks in the cart (every piece of the look, any size/color) and what each takes off. */
+    looks: z.array(LookBundleSchema),
+    lookDiscount: z.number().int(),
+    /** A valid promo code was entered but set aside because the look discount is bigger. */
+    discountCodeIgnored: z.boolean(),
     total: z.number().int(),
   })
   .openapi("OrderQuote");
@@ -78,6 +91,8 @@ const OrderView = z
     subtotal: z.number().int(),
     shippingFee: z.number().int(),
     discountTotal: z.number().int(),
+    /** Part of discountTotal that comes from complete looks. */
+    lookDiscount: z.number().int(),
     total: z.number().int(),
     trackingNumber: z.string().nullable(),
     /** The delivery company's own status text for the parcel (as it reports it), when known. */
@@ -100,6 +115,9 @@ const toQuote = (q: Awaited<ReturnType<typeof computeQuote>>) => ({
   freeShipping: q.freeShipping,
   discountTotal: q.discountTotal,
   discount: q.discount ? { code: q.discount.code, amount: q.discount.amount } : null,
+  looks: q.looks,
+  lookDiscount: q.lookDiscount,
+  discountCodeIgnored: q.discountCodeIgnored,
   total: q.total,
 });
 
@@ -177,9 +195,9 @@ orderRoutes.openapi(
       await Promise.race([syncTracking(db, c.get("delivery"), stale).catch(() => null), new Promise((r) => setTimeout(r, 4000))]);
     }
     const o = (
-      await db.query<{ id: string; order_number: string; status: "pending"; payment_method: "cod"; payment_status: "unpaid"; delivery_type: "home"; name_ar: string; name_fr: string; subtotal: number; shipping_fee: number; discount_total: number; total: number; tracking_number: string | null; delivery_status: string | null; delivery_company: string | null; created_at: unknown }>(
+      await db.query<{ id: string; order_number: string; status: "pending"; payment_method: "cod"; payment_status: "unpaid"; delivery_type: "home"; name_ar: string; name_fr: string; subtotal: number; shipping_fee: number; discount_total: number; look_discount: number; total: number; tracking_number: string | null; delivery_status: string | null; delivery_company: string | null; created_at: unknown }>(
         `select o.id, o.order_number, o.status, o.payment_method, o.payment_status, o.delivery_type, w.name_ar, w.name_fr,
-                o.subtotal, o.shipping_fee, o.discount_total, o.total, o.tracking_number, o.delivery_status, o.delivery_company, o.created_at
+                o.subtotal, o.shipping_fee, o.discount_total, o.look_discount, o.total, o.tracking_number, o.delivery_status, o.delivery_company, o.created_at
            from public.orders o join public.wilayas w on w.code = o.wilaya_code
           where o.order_number = $1 and o.public_token = $2`,
         [orderNumber, token],
@@ -198,7 +216,7 @@ orderRoutes.openapi(
         deliveryStatus: o.delivery_status,
         carrierTrackingUrl: await carrierTrackingUrl(db, o.delivery_company, o.tracking_number),
         orderNumber: Number(o.order_number), status: o.status, paymentMethod: o.payment_method, paymentStatus: o.payment_status, deliveryType: o.delivery_type,
-        wilaya: locale === "ar" ? o.name_ar : o.name_fr, subtotal: Number(o.subtotal), shippingFee: Number(o.shipping_fee), discountTotal: Number(o.discount_total), total: Number(o.total),
+        wilaya: locale === "ar" ? o.name_ar : o.name_fr, subtotal: Number(o.subtotal), shippingFee: Number(o.shipping_fee), discountTotal: Number(o.discount_total), lookDiscount: Number(o.look_discount), total: Number(o.total),
         trackingNumber: o.tracking_number, createdAt: new Date(o.created_at as string).toISOString(),
         items: items.map((i) => ({ name: i.product_name, size: i.size, color: i.color, unitPrice: Number(i.unit_price), quantity: Number(i.quantity), lineTotal: Number(i.line_total) })),
       },

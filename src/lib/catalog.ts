@@ -149,8 +149,8 @@ export async function getOffers(db: Db, locale: Locale) {
 }
 
 export async function getLooks(db: Db, locale: Locale, collectionId: string | null) {
-  const rows = await db.query<{ id: string; image_path: string; alt: unknown; slugs: string[] | null }>(
-    `select l.id, l.image_path, l.alt,
+  const rows = await db.query<{ id: string; image_path: string; alt: unknown; name: unknown; discount_percent: number | null; slugs: string[] | null }>(
+    `select l.id, l.image_path, l.alt, l.name, l.discount_percent,
             array_agg(p.slug order by lp.sort_order) filter (where p.id is not null) as slugs
        from public.looks l
        left join public.look_products lp on lp.look_id = l.id
@@ -161,7 +161,9 @@ export async function getLooks(db: Db, locale: Locale, collectionId: string | nu
   );
   return rows.map((l, i) => ({
     id: l.id,
-    image: { url: imageUrl(l.image_path) ?? "", alt: pickOrNull(l.alt, locale) ?? `Look ${i + 1}` },
+    image: { url: imageUrl(l.image_path) ?? "", alt: pickOrNull(l.alt, locale) ?? pickOrNull(l.name, locale) ?? `Look ${i + 1}` },
+    name: pickOrNull(l.name, locale),
+    discountPercent: l.discount_percent === null ? null : Number(l.discount_percent),
     productSlugs: l.slugs ?? [],
   }));
 }

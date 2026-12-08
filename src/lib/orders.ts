@@ -1,13 +1,15 @@
 import type { Db, Query } from "./db.js";
 import { ApiError } from "./errors.js";
 import { phoneKey } from "./fingerprint.js";
-import { pick } from "./i18n.js";
+import { pick, pickOrNull } from "./i18n.js";
 
 export interface OrderInput {
   items: { variantId: string; quantity: number }[];
   wilayaCode: number;
   deliveryType: "home" | "desk";
   discountCode?: string | null;
+  /** Language of the look names in the quote (default ar). */
+  locale?: "ar" | "fr" | "en";
 }
 
 export interface QuoteLine {
@@ -21,14 +23,54 @@ export interface QuoteLine {
   lineTotal: number;
 }
 
+/** A complete look found in the cart: `sets` times every piece of it, `amount` DA off. */
+export interface LookBundle {
+  id: string;
+  name: string | null;
+  percent: number;
+  sets: number;
+  amount: number;
+}
+
 export interface Quote {
   lines: QuoteLine[];
   subtotal: number;
   shippingFee: number;
   freeShipping: boolean;
+  /** Promo code discount (null when no code, or when the look discount was better and the code was set aside). */
   discount: { id: string; code: string; amount: number } | null;
+  /** Complete looks in the cart and their discount. */
+  looks: LookBundle[];
+  lookDiscount: number;
+  /** A valid promo code was entered but the look discount was bigger: the two are never combined. */
+  discountCodeIgnored: boolean;
+  /** Promo code + look discount. */
   discountTotal: number;
   total: number;
+}
+
+type BundleLook = { id: string; name: unknown; percent: number; productIds: string[] };
+
+/**
+ * Finds complete looks in a cart. `units` maps a product id to the unit prices of its pieces in the cart
+ * (any size or color). Looks are tried biggest discount first; each piece counts for one look only,
+ * and the cheapest pieces are used first. A look needs at least 2 pieces.
+ */
+export function findBundles(looks: BundleLook[], units: Map<string, number[]>, locale: "ar" | "fr" | "en" = "ar"): LookBundle[] {
+  const pool = new Map([...units].map(([k, v]) => [k, [...v].sort((a, b) => a - b)]));
+  const out: LookBundle[] = [];
+  const ordered = [...looks].sort((a, b) => b.percent - a.percent);
+  for (const l of ordered) {
+    const ids = [...new Set(l.productIds)];
+    if (ids.length < 2) continue;
+    const sets = Math.min(...ids.map((id) => pool.get(id)?.length ?? 0));
+    if (sets <= 0) continue;
+    let sum = 0;
+    for (const id of ids) sum += pool.get(id)!.splice(0, sets).reduce((n, p) => n + p, 0);
+    const amount = Math.floor((sum * l.percent) / 100);
+    if (amount > 0) out.push({ id: l.id, name: pickOrNull(l.name, locale), percent: l.percent, sets, amount });
+  }
+  return out;
 }
 
 /** Normalises an Algerian phone number to the local format 0XXXXXXXXX. Returns null when it is not plausible. */
@@ -65,8 +107,8 @@ export async function computeQuote(q: Query, input: OrderInput, opts: { forUpdat
   for (const n of wanted.values()) if (n > 10) fail(422, "invalid_items", "At most 10 units of the same item per order");
 
   const ids = [...wanted.keys()];
-  const rows = await q.query<{ id: string; size: string; color: string; stock: number; price: number; slug: string; name: unknown }>(
-    `select v.id, v.size, v.color, v.stock, v.price, p.slug, p.name
+  const rows = await q.query<{ id: string; product_id: string; size: string; color: string; stock: number; price: number; slug: string; name: unknown }>(
+    `select v.id, v.product_id, v.size, v.color, v.stock, v.price, p.slug, p.name
        from public.product_variants v join public.products p on p.id = v.product_id and p.is_published
       where v.id = any($1::uuid[]) ${opts.forUpdate ? "for update of v" : ""}`,
     [ids],
@@ -80,6 +122,26 @@ export async function computeQuote(q: Query, input: OrderInput, opts: { forUpdat
     lines.push({ variantId, productSlug: v.slug, name: pick(v.name, "ar"), size: v.size, color: v.color, unitPrice: Number(v.price), quantity, lineTotal: Number(v.price) * quantity });
   }
   const subtotal = lines.reduce((n, l) => n + l.lineTotal, 0);
+
+  // Look bundles: published looks with a discount whose (published) pieces are all in the cart.
+  const units = new Map<string, number[]>();
+  for (const [variantId, quantity] of wanted) {
+    const v = byId.get(variantId)!;
+    const list = units.get(v.product_id) ?? [];
+    for (let i = 0; i < quantity; i++) list.push(Number(v.price));
+    units.set(v.product_id, list);
+  }
+  const candidates = await q.query<{ id: string; name: unknown; percent: number; product_ids: string[] }>(
+    `select l.id, l.name, l.discount_percent as percent, array_agg(lp.product_id) as product_ids
+       from public.looks l
+       join public.look_products lp on lp.look_id = l.id
+       join public.products p on p.id = lp.product_id and p.is_published
+      where l.is_published and l.discount_percent is not null
+        and exists (select 1 from public.look_products x where x.look_id = l.id and x.product_id = any($1::uuid[]))
+      group by l.id order by l.discount_percent desc, l.sort_order, l.id`,
+    [[...units.keys()]],
+  );
+  let looks = findBundles(candidates.map((r) => ({ id: r.id, name: r.name, percent: Number(r.percent), productIds: r.product_ids })), units, input.locale);
 
   const w = (await q.query<{ home_fee: number; desk_fee: number }>(`select home_fee, desk_fee from public.wilayas where code = $1 and active`, [input.wilayaCode]))[0];
   if (!w) return fail(422, "invalid_wilaya", "Delivery is not available to this wilaya");
@@ -105,8 +167,20 @@ export async function computeQuote(q: Query, input: OrderInput, opts: { forUpdat
     const amount = d.kind === "percent" ? Math.floor((subtotal * Number(d.value)) / 100) : Math.min(Number(d.value), subtotal);
     discount = { id: d.id, code, amount };
   }
-  const discountTotal = discount?.amount ?? 0;
-  return { lines, subtotal, shippingFee, freeShipping, discount, discountTotal, total: subtotal + shippingFee - discountTotal };
+  // A promo code and a look discount are never combined: the customer gets the bigger one.
+  let lookDiscount = looks.reduce((n, l) => n + l.amount, 0);
+  let discountCodeIgnored = false;
+  if (discount && lookDiscount > 0) {
+    if (discount.amount > lookDiscount) {
+      looks = [];
+      lookDiscount = 0;
+    } else {
+      discount = null;
+      discountCodeIgnored = true;
+    }
+  }
+  const discountTotal = (discount?.amount ?? 0) + lookDiscount;
+  return { lines, subtotal, shippingFee, freeShipping, discount, looks, lookDiscount, discountCodeIgnored, discountTotal, total: subtotal + shippingFee - discountTotal };
 }
 
 export interface CustomerInput {
@@ -149,10 +223,10 @@ export async function createOrder(db: Db, input: OrderInput & { customer: Custom
     const order = (
       await q.query<{ id: string; order_number: string; public_token: string }>(
         `insert into public.orders (customer_id, payment_method, payment_status, delivery_type, wilaya_code, discount_code_id, subtotal, shipping_fee, discount_total, total,
-                                    customer_name, customer_phone, commune_id, address, locale, ad_source, ad_medium, ad_campaign, ad_content, phone_key, ip_key)
-         values ($14, $1, $13, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $15, $16, $17, $18, $19, $20, $21) returning id, order_number, public_token`,
+                                    customer_name, customer_phone, commune_id, address, locale, ad_source, ad_medium, ad_campaign, ad_content, phone_key, ip_key, look_discount, look_bundles)
+         values ($14, $1, $13, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $15, $16, $17, $18, $19, $20, $21, $22, $23::jsonb) returning id, order_number, public_token`,
         [input.paymentMethod, input.deliveryType, input.wilayaCode, quote.discount?.id ?? null, quote.subtotal, quote.shippingFee, quote.discountTotal, quote.total,
-         input.customer.name.trim(), phone, input.customer.communeId, input.customer.address.trim(), input.paymentMethod === "chargily" ? "pending" : "unpaid", input.customerId ?? null, input.locale ?? "ar", input.attribution?.source ?? null, input.attribution?.medium ?? null, input.attribution?.campaign ?? null, input.attribution?.content ?? null, phoneKey(phone), input.ipKey ?? null],
+         input.customer.name.trim(), phone, input.customer.communeId, input.customer.address.trim(), input.paymentMethod === "chargily" ? "pending" : "unpaid", input.customerId ?? null, input.locale ?? "ar", input.attribution?.source ?? null, input.attribution?.medium ?? null, input.attribution?.campaign ?? null, input.attribution?.content ?? null, phoneKey(phone), input.ipKey ?? null, quote.lookDiscount, quote.looks.length ? JSON.stringify(quote.looks) : null],
       )
     )[0]!;
     for (const l of quote.lines) {
