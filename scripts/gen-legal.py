@@ -141,6 +141,7 @@ This contract is governed by Algerian law and Algerian courts have jurisdiction.
 - **عند الطلب:** الاسم، رقم الهاتف، الولاية والبلدية والعنوان.
 - **عند إنشاء حساب (اختياري):** البريد الإلكتروني وكلمة المرور (تحفظها خدمة المصادقة مشفّرة)، والاسم والهاتف إن أدخلتهما.
 - **عند الاشتراك في النشرة:** بريدك الإلكتروني فقط.
+- **عند تقييم منتج (اختياري، بعد استلام الطلبية):** النجوم ورأيك والصور التي تضيفها والاسم الذي تختاره للعرض. **تُنشر للعموم** في صفحة المنتج بعد مراجعتنا، دون هاتف أو عنوان (نخفي أي رقم هاتف مكتوب في النص). يمكنك طلب حذف تقييمك في أي وقت عبر صفحة «تواصل معنا».
 - **في جهازك:** سلة المشتريات والمفضلة تُحفظ في متصفحك، وملف جلسة عند تسجيل الدخول.
 
 ## 2. لماذا نستعمل بياناتك
@@ -170,6 +171,7 @@ This contract is governed by Algerian law and Algerian courts have jurisdiction.
 - **À la commande :** nom, numéro de téléphone, wilaya, commune et adresse.
 - **À la création d'un compte (facultatif) :** e-mail et mot de passe (conservé chiffré par le service d'authentification), plus nom et téléphone si vous les saisissez.
 - **À l'inscription à la newsletter :** votre e-mail uniquement.
+- **Quand vous notez un article (facultatif, après réception de la commande) :** la note, votre avis, les photos ajoutées et le nom que vous choisissez d'afficher. Ils sont **publiés** sur la page du produit après vérification, sans téléphone ni adresse (tout numéro écrit dans le texte est masqué). Vous pouvez demander la suppression de votre avis à tout moment via la page « Contact ».
 - **Sur votre appareil :** panier et favoris sont stockés dans votre navigateur, ainsi qu'un cookie de session lorsque vous êtes connecté.
 
 ## 2. Pourquoi nous utilisons vos données
@@ -199,6 +201,7 @@ Nous pouvons mettre à jour cette politique et publier la nouvelle date sur cett
 - **When you order:** name, phone number, wilaya, commune and address.
 - **When you create an account (optional):** email and password (kept encrypted by the authentication service), plus name and phone if you enter them.
 - **When you join the newsletter:** your email only.
+- **When you rate an item (optional, after delivery):** your stars, review, the photos you add and the name you choose to show. They are **published** on the product page after we check them, without your phone or address (any phone number written in the text is hidden). You can ask us to delete your review at any time through the Contact page.
 - **On your device:** your cart and favorites are stored in your browser, plus a session cookie when you are signed in.
 
 ## 2. Why we use your data
