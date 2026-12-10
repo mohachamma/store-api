@@ -92,18 +92,24 @@ adminPagesRoutes.openapi(
 // ---------------------------------------------------------------------------
 const MessageText = z.object({ ar: z.string().trim().max(700), fr: z.string().trim().max(700), en: z.string().trim().max(700) });
 const WhatsappMessages = z
-  .object({ ask: MessageText, confirm: MessageText, tracking: MessageText })
-  .openapi("WhatsappMessages", { description: "Placeholders: {name} {number} {total} {tracking} {link} {carrierLink}. An empty text brings back the default one." });
+  .object({ ask: MessageText, confirm: MessageText, tracking: MessageText, backInStock: MessageText })
+  .openapi("WhatsappMessages", { description: "Placeholders: {name} {number} {total} {tracking} {link} {carrierLink}; backInStock: {product} {size} {color} {link}. An empty text brings back the default one." });
+const WhatsappMessagesInput = WhatsappMessages.partial({ backInStock: true }).openapi("WhatsappMessagesInput", { description: "backInStock omitted = unchanged." });
 
 adminPagesRoutes.openapi(
   createRoute({ method: "get", path: "/admin/whatsapp-messages", tags: ["Admin"], security, summary: "The three WhatsApp message texts (defaults filled in)", responses: { 200: json(WhatsappMessages, "OK"), ...errors } }),
   async (c) => c.json(await loadMessages(c.get("db")), 200),
 );
 adminPagesRoutes.openapi(
-  createRoute({ method: "put", path: "/admin/whatsapp-messages", tags: ["Admin"], security, summary: "Save the WhatsApp message texts", request: { body: body(WhatsappMessages) }, responses: { 200: json(WhatsappMessages, "Saved"), ...errors } }),
+  createRoute({ method: "put", path: "/admin/whatsapp-messages", tags: ["Admin"], security, summary: "Save the WhatsApp message texts", request: { body: body(WhatsappMessagesInput) }, responses: { 200: json(WhatsappMessages, "Saved"), ...errors } }),
   async (c) => {
     const b = c.req.valid("json");
-    await c.get("db").query(`insert into public.site_settings (key, value) values ('whatsapp_messages', $1::jsonb) on conflict (key) do update set value = excluded.value`, [JSON.stringify(b)]);
+    // An older dashboard sends only the first three texts: keep the saved back-in-stock text then.
+    await c.get("db").query(
+      `insert into public.site_settings (key, value) values ('whatsapp_messages', $1::jsonb)
+       on conflict (key) do update set value = public.site_settings.value || excluded.value`,
+      [JSON.stringify(b)],
+    );
     return c.json(await loadMessages(c.get("db")), 200);
   },
 );
