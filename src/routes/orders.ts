@@ -11,6 +11,8 @@ import { computeQuote, createOrder } from "../lib/orders.js";
 import { syncTracking } from "../lib/tracking.js";
 import { loadMessages, render, waLink } from "../lib/whatsapp.js";
 import type { AppEnv } from "../lib/types.js";
+import { imageUrl } from "../lib/media.js";
+import { reviewSettings } from "../lib/reviews.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
 const body = <T extends z.ZodTypeAny>(schema: T) => ({ required: true, content: { "application/json": { schema } } });
@@ -105,7 +107,19 @@ const OrderView = z
     /** WhatsApp link to the store with "I confirm my order #N" already typed (null when the store has no WhatsApp number). */
     whatsappConfirmUrl: z.string().nullable(),
     createdAt: z.string(),
-    items: z.array(z.object({ name: z.string(), size: z.string(), color: z.string(), unitPrice: z.number().int(), quantity: z.number().int(), lineTotal: z.number().int() })),
+    /** The order is delivered and the store takes reviews: each item can be rated once (POST /orders/{n}/reviews). */
+    canReview: z.boolean(),
+    items: z.array(
+      z.object({
+        id: z.string().uuid(),
+        name: z.string(), size: z.string(), color: z.string(), unitPrice: z.number().int(), quantity: z.number().int(), lineTotal: z.number().int(),
+        /** Product page of this piece (null when the product was removed or hidden). */
+        productSlug: z.string().nullable(),
+        image: z.string().nullable(),
+        /** The customer's review of this piece, once written. */
+        review: z.object({ rating: z.number().int(), status: z.enum(["pending", "published", "hidden"]) }).nullable(),
+      }),
+    ),
   })
   .openapi("OrderView");
 
@@ -211,10 +225,21 @@ orderRoutes.openapi(
       )
     )[0];
     if (!o) throw new ApiError(404, "not_found", "Order not found");
-    const items = await db.query<{ product_name: string; size: string; color: string; unit_price: number; quantity: number; line_total: number }>(
-      `select product_name, size, color, unit_price, quantity, line_total from public.order_items where order_id = $1 order by id`,
-      [o.id],
-    );
+    const [items, reviews] = await Promise.all([
+      db.query<{ id: string; product_name: string; size: string; color: string; unit_price: number; quantity: number; line_total: number; slug: string | null; image: string | null; rating: number | null; review_status: "pending" | "published" | "hidden" | null }>(
+        `select i.id, i.product_name, i.size, i.color, i.unit_price, i.quantity, i.line_total, p.slug,
+                (select im.path from public.product_images im where im.product_id = p.id
+                  order by (lower(coalesce(im.color, '')) = lower(i.color)) desc, im.sort_order, im.id limit 1) as image,
+                r.rating, r.status as review_status
+           from public.order_items i
+           left join public.product_variants v on v.id = i.variant_id
+           left join public.products p on p.id = v.product_id and p.is_published
+           left join public.reviews r on r.order_item_id = i.id
+          where i.order_id = $1 order by i.id`,
+        [o.id],
+      ),
+      reviewSettings(db),
+    ]);
     const storeWa = ((await getSetting(db, "store_info")) as { whatsapp?: string } | null)?.whatsapp?.trim();
     const confirmText = render((await loadMessages(db)).confirm[locale], { number: o.order_number });
     return c.json(
@@ -225,7 +250,12 @@ orderRoutes.openapi(
         orderNumber: Number(o.order_number), status: o.status, paymentMethod: o.payment_method, paymentStatus: o.payment_status, deliveryType: o.delivery_type,
         wilaya: locale === "ar" ? o.name_ar : o.name_fr, subtotal: Number(o.subtotal), shippingFee: Number(o.shipping_fee), discountTotal: Number(o.discount_total), lookDiscount: Number(o.look_discount), total: Number(o.total),
         trackingNumber: o.tracking_number, createdAt: new Date(o.created_at as string).toISOString(),
-        items: items.map((i) => ({ name: i.product_name, size: i.size, color: i.color, unitPrice: Number(i.unit_price), quantity: Number(i.quantity), lineTotal: Number(i.line_total) })),
+        canReview: reviews.enabled && (o.status as string) === "delivered",
+        items: items.map((i) => ({
+          id: i.id, name: i.product_name, size: i.size, color: i.color, unitPrice: Number(i.unit_price), quantity: Number(i.quantity), lineTotal: Number(i.line_total),
+          productSlug: i.slug, image: imageUrl(i.image),
+          review: i.rating === null ? null : { rating: Number(i.rating), status: i.review_status! },
+        })),
       },
       200,
     );

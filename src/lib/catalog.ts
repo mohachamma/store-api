@@ -23,6 +23,8 @@ export interface SummaryRow {
   image_alt: unknown;
   /** Distinct colors of the product's variants (one entry per color name). */
   colors: { color: string; color_hex: string | null; image: string | null }[] | null;
+  /** Published reviews (average, count); null/absent when reviews are off. */
+  rating?: { avg: number | string | null; n: number } | null;
 }
 
 /** Published products with their cheapest variant and first image. Append WHERE / ORDER BY yourself. */
@@ -32,7 +34,10 @@ export const SUMMARY_SQL = `
          (select jsonb_agg(jsonb_build_object('color', x.color, 'color_hex', x.color_hex,
                    'image', (select i.path from public.product_images i where i.product_id = p.id and lower(i.color) = lower(x.color) order by i.sort_order, i.id limit 1)) order by lower(x.color))
             from (select distinct on (lower(v.color)) v.color, v.color_hex, v.id as first_id from public.product_variants v
-                   where v.product_id = p.id and v.color <> '' order by lower(v.color), v.id) x) as colors
+                   where v.product_id = p.id and v.color <> '' order by lower(v.color), v.id) x) as colors,
+         (select jsonb_build_object('avg', round(avg(r.rating), 1), 'n', count(*)) from public.reviews r
+           where r.product_id = p.id and r.status = 'published'
+             and not exists (select 1 from public.site_settings s where s.key = 'reviews' and s.value->>'enabled' = 'false')) as rating
     from public.products p
     join public.categories c on c.id = p.category_id and c.is_active
     left join public.brands b on b.id = p.brand_id and b.is_active
@@ -55,6 +60,7 @@ export function toSummary(r: SummaryRow, locale: Locale) {
     brand: r.brand_slug && r.brand_name ? { slug: r.brand_slug, name: r.brand_name } : null,
     isNew: Boolean(r.is_new),
     colors: (r.colors ?? []).map((c) => ({ name: c.color, hex: swatchHex(c.color, c.color_hex), image: imageUrl(c.image) })),
+    rating: r.rating && Number(r.rating.n) > 0 ? { average: Number(r.rating.avg), count: Number(r.rating.n) } : null,
   };
 }
 
