@@ -33,6 +33,8 @@ export const ProductSummarySchema = z
     isNew: z.boolean(),
     /** One entry per color of the product, for the small round swatches (hex null = unknown, show a neutral dot). */
     colors: z.array(z.object({ name: z.string(), hex: z.string().nullable(), image: z.string().nullable().openapi({ description: "First photo linked to this color (for swapping the card photo), or null" }) })),
+    /** Stars from published verified reviews (one decimal), null when none or reviews are off. */
+    rating: z.object({ average: z.number(), count: z.number().int() }).nullable(),
   })
   .openapi("ProductSummary");
 

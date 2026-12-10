@@ -75,7 +75,8 @@ describe("placing an order", () => {
     const ok = await api("GET", `/orders/${r.body.orderNumber}?token=${r.body.token}&locale=fr`);
     expect(ok.status).toBe(200);
     expect(ok.body).toMatchObject({ orderNumber: r.body.orderNumber, status: "pending", paymentMethod: "cod", wilaya: "Alger", total: 2900 });
-    expect(ok.body.items).toEqual([{ name: "تيشرت سميك أسود", size: "M", color: "black", unitPrice: 2400, quantity: 1, lineTotal: 2400 }]);
+    expect(ok.body.items).toEqual([expect.objectContaining({ name: "تيشرت سميك أسود", size: "M", color: "black", unitPrice: 2400, quantity: 1, lineTotal: 2400, review: null })]);
+    expect(ok.body.canReview).toBe(false);
     expect(JSON.stringify(ok.body)).not.toMatch(/Test Customer|0550|rue des Tests/);
     expect((await api("GET", `/orders/${r.body.orderNumber}?token=00000000-0000-4000-8000-000000000000`)).status).toBe(404);
     expect((await api("GET", `/orders/${r.body.orderNumber}`)).status).toBe(422); // token is required
