@@ -1,10 +1,11 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { getEnv } from "../env.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
+import { sendPurchase } from "../lib/ad-events.js";
 import { syncTracking } from "../lib/tracking.js";
 import type { AppEnv } from "../lib/types.js";
 
-const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int() }).openapi("CleanupResult");
+const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int() }).openapi("CleanupResult");
 
 export const cronRoutes = new OpenAPIHono<AppEnv>();
 
@@ -37,6 +38,16 @@ cronRoutes.openapi(
         // One failing parcel must not stop the others.
       }
     }
-    return c.json({ expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length }, 200);
+    // Ad platforms: send again the purchases that failed (the platforms accept events up to 7 days old), then erase the
+    // match data of orders older than 30 days (sent or not).
+    const retry = await db.query<{ id: string }>(
+      `select id from public.orders where ad_match is not null and ad_events is not null and status <> 'cancelled'
+          and (ad_events->'meta'->>'status' = 'failed' or ad_events->'tiktok'->>'status' = 'failed')
+          and coalesce((ad_events->'meta'->>'tries')::int, 0) < 5 and coalesce((ad_events->'tiktok'->>'tries')::int, 0) < 5
+          and created_at > now() - interval '7 days' order by created_at limit 50`,
+    );
+    for (const o of retry) await sendPurchase(db, o.id, "retry");
+    const erased = await db.query<{ id: string }>(`update public.orders set ad_match = null where ad_match is not null and created_at < now() - interval '30 days' returning id`);
+    return c.json({ expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length }, 200);
   },
 );

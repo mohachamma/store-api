@@ -25,6 +25,8 @@ import { adminTeamRoutes } from "./routes/admin-team.js";
 import { adminProfitRoutes } from "./routes/admin-profit.js";
 import { adminStoreSalesRoutes } from "./routes/admin-store-sales.js";
 import { adminStoreRoutes } from "./routes/admin-store.js";
+import { adminSizeGuideRoutes } from "./routes/admin-size-guides.js";
+import { adminTrackingRoutes } from "./routes/admin-tracking.js";
 import { adminRoutes } from "./routes/admin.js";
 import { authRoutes } from "./routes/auth.js";
 import { catalogRoutes } from "./routes/catalog.js";
@@ -41,7 +43,7 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.33.0",
+    version: "0.34.0",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
@@ -114,6 +116,8 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", adminDeliveryRoutes);
   app.route("/", adminHomeRoutes);
   app.route("/", adminPagesRoutes);
+  app.route("/", adminSizeGuideRoutes);
+  app.route("/", adminTrackingRoutes);
   app.openAPIRegistry.registerComponent("securitySchemes", "bearerAuth", { type: "http", scheme: "bearer", bearerFormat: "JWT" });
 
   app.doc31("/openapi.json", OPENAPI_INFO);

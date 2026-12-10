@@ -1,5 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { getBrand, getBrands, getBrandsStrip, getCategoryCards, getLooks, lookColorSets, lookColorsOut, getNewsletter, getOffers, getWhyUs, getSale, getSetting, groupRows, SIZE_RANK, SUMMARY_SQL, toSummary, type SummaryRow } from "../lib/catalog.js";
+import { guideIdsFor, guideOut, loadGuide, SizeGuideSchema } from "../lib/size-guides.js";
+import { getTracking, PURCHASE_MOMENTS } from "../lib/ad-events.js";
 import { swatchHex } from "../lib/colors.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LocaleQuery, pick, pickOrNull } from "../lib/i18n.js";
@@ -56,6 +58,8 @@ const ProductSchema = ProductSummarySchema.extend({
   images: z.array(ImageSchema.extend({ color: z.string().nullable() })),
   sizes: z.array(z.string()),
   variants: z.array(VariantSchema),
+  /** The size guide (the product's own, else its category's or the nearest category above; null = none). */
+  sizeGuide: SizeGuideSchema.nullable(),
 }).openapi("Product");
 
 const LookPieceColorSchema = z
@@ -103,7 +107,8 @@ const LookDetailSchema = z
     name: z.string().nullable(),
     discountPercent: z.number().int().nullable(),
     /** The pieces in the owner's order (published only), each with its sizes/colors, and the color worn in the photo. */
-    items: z.array(ProductSummarySchema.extend({ variants: z.array(VariantSchema), lookColor: z.string().nullable() })),
+    /** `sizeGuideId`: open it with GET /catalog/size-guides/{id} (null = no guide). */
+    items: z.array(ProductSummarySchema.extend({ variants: z.array(VariantSchema), lookColor: z.string().nullable(), sizeGuideId: z.string().uuid().nullable() })),
     ...lookColorFields,
   })
   .openapi("LookDetail");
@@ -183,6 +188,18 @@ const SiteSchema = z
     disclaimer: z.string().nullable(),
     /** The store's own name and logo (edited in the dashboard); logoUrl is null until a logo is uploaded. */
     brand: z.object({ name: z.string(), logoUrl: z.string().nullable(), iconUrl: z.string().nullable().openapi({ description: "Square app icon (browser tab and phone home screen); null until uploaded" }) }),
+    /**
+     * Ad pixels to load (null = off). `purchaseOn`: when the purchase counts ("placed" → the storefront also fires the
+     * browser Purchase with event id `purchase-<orderNumber>`, the server sends the same id; otherwise only the server sends it).
+     * `consentRequired`: load the pixels only after the visitor accepts the ad-cookies bar (`consentText`, null = default text).
+     */
+    tracking: z.object({
+      metaPixelId: z.string().nullable(),
+      tiktokPixelId: z.string().nullable(),
+      purchaseOn: z.enum(PURCHASE_MOMENTS),
+      consentRequired: z.boolean(),
+      consentText: z.string().nullable(),
+    }),
   })
   .openapi("Site");
 
@@ -206,8 +223,14 @@ catalogRoutes.openapi(
   async (c) => {
     const { locale } = c.req.valid("query");
     const db = c.get("db");
-    const [a, brand, d] = await Promise.all([getSetting(db, "announcement"), getBrand(db), getSetting(db, "disclaimer")]);
-    return c.json({ announcement: pickOrNull(a, locale), disclaimer: pickOrNull(d, locale), brand }, 200);
+    const [a, brand, d, t] = await Promise.all([getSetting(db, "announcement"), getBrand(db), getSetting(db, "disclaimer"), getTracking(db)]);
+    const on = (p: "meta" | "tiktok") => (t[p].enabled && t[p].pixelId ? t[p].pixelId : null);
+    return c.json({
+      announcement: pickOrNull(a, locale),
+      disclaimer: pickOrNull(d, locale),
+      brand,
+      tracking: { metaPixelId: on("meta"), tiktokPixelId: on("tiktok"), purchaseOn: t.purchaseOn, consentRequired: t.consent.required, consentText: pickOrNull(t.consent.text, locale) },
+    }, 200);
   },
 );
 
@@ -466,7 +489,7 @@ catalogRoutes.openapi(
     const db = c.get("db");
     const row = (await db.query<SummaryRow & { description: unknown; audience: (typeof AUDIENCES)[number]; category_id: string }>(`${SUMMARY_SQL.replace("select p.id,", "select p.description, p.audience, p.category_id, p.id,")} where p.slug = $1 and p.is_published`, [slug]))[0];
     if (!row) throw new ApiError(404, "not_found", "Product not found");
-    const [images, variants, path] = await Promise.all([
+    const [images, variants, path, guideIds] = await Promise.all([
       db.query<{ path: string; alt: unknown; color: string | null }>(`select path, alt, color from public.product_images where product_id = $1 order by sort_order, id`, [row.id]),
       db.query<{ id: string; size: string; color: string; color_hex: string | null; stock: number; price: number; compare_at_price: number | null }>(
         `select v.id, v.size, v.color, v.color_hex, v.stock, v.price, v.compare_at_price from public.product_variants v where v.product_id = $1 order by ${SIZE_RANK}, v.color`,
@@ -478,7 +501,10 @@ catalogRoutes.openapi(
          select slug, name from up order by lvl desc`,
         [row.category_id],
       ),
+      guideIdsFor(db, [row.id]),
     ]);
+    const guideId = guideIds.get(row.id);
+    const guide = guideId ? await loadGuide(db, guideId) : null;
     const summary = toSummary(row, locale);
     const imgs = images.map((i) => ({ url: imageUrl(i.path) ?? "", alt: pickOrNull(i.alt, locale) ?? summary.name, color: i.color }));
     return c.json(
@@ -498,9 +524,26 @@ catalogRoutes.openapi(
           price: Number(v.price),
           compareAtPrice: v.compare_at_price && Number(v.compare_at_price) > Number(v.price) ? Number(v.compare_at_price) : null,
         })),
+        sizeGuide: guide ? guideOut(guide, locale) : null,
       },
       200,
     );
+  },
+);
+
+catalogRoutes.openapi(
+  createRoute({
+    method: "get",
+    path: "/catalog/size-guides/{id}",
+    tags: ["Catalog"],
+    summary: "A size guide (measurement table, how to measure, height/weight ranges for \"find my size\")",
+    request: { params: z.object({ id: z.string().uuid() }), query: Q },
+    responses: { 200: json(SizeGuideSchema, "OK"), ...notFound },
+  }),
+  async (c) => {
+    const g = await loadGuide(c.get("db"), c.req.valid("param").id);
+    if (!g) throw new ApiError(404, "not_found", "Size guide not found");
+    return c.json(guideOut(g, c.req.valid("query").locale), 200);
   },
 );
 
@@ -534,7 +577,8 @@ catalogRoutes.openapi(
       : [];
     const name = pickOrNull(look.name, locale);
     const alt = pickOrNull(look.alt, locale) ?? name ?? "Look";
-    const colors = (await lookColorSets(db, [look.id])).get(look.id);
+    const [colorSets, guideIds] = await Promise.all([lookColorSets(db, [look.id]), guideIdsFor(db, rows.map((r) => r.id))]);
+    const colors = colorSets.get(look.id);
     return c.json(
       {
         id: look.id,
@@ -545,6 +589,7 @@ catalogRoutes.openapi(
         items: rows.map((r) => ({
           ...toSummary(r, locale),
           lookColor: r.look_color,
+          sizeGuideId: guideIds.get(r.id) ?? null,
           variants: variants
             .filter((v) => v.product_id === r.id)
             .map((v) => ({

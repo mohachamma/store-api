@@ -1,6 +1,7 @@
 import type { Db } from "./db.js";
 import type { DeliveryProvider } from "./delivery/types.js";
 import { moveOrder } from "./order-status.js";
+import { sendPurchase } from "./ad-events.js";
 
 const plain = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().trim();
 
@@ -40,6 +41,7 @@ export async function syncTracking(db: Db, providers: Record<string, DeliveryPro
   const move = async (to: "shipped" | "delivered" | "returned", from: string[]) => ((await db.tx((q) => moveOrder(q, o.id, to, from))) ? to : status);
   if (next === "shipped" && status === "confirmed") status = await move("shipped", ["confirmed"]);
   if (next === "delivered" && (status === "confirmed" || status === "shipped")) status = await move("delivered", ["confirmed", "shipped"]);
+  if (status === "delivered" && o.status !== "delivered") await sendPurchase(db, o.id, "delivered");
   if (next === "returned" && (status === "confirmed" || status === "shipped")) status = await move("returned", ["confirmed", "shipped"]);
   return { deliveryStatus: t.status, status };
 }

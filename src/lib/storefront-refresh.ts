@@ -3,7 +3,7 @@ import { getEnv } from "../env.js";
 import type { AppEnv } from "./types.js";
 
 /** Dashboard areas that never change what the storefront shows (orders, customers, money, team...): saving there must not empty the storefront's cache. */
-const NOT_STOREFRONT = /^\/admin\/(orders|customers|buyers|events|expenses|profit|profit-settings|ads|admins|stats|newsletter\/subscribers|whatsapp-messages|delivery|uploads)(\/|$)/;
+const NOT_STOREFRONT = /^\/admin\/(orders|customers|buyers|events|expenses|profit|profit-settings|ads|admins|stats|newsletter\/subscribers|whatsapp-messages|delivery|uploads|tracking\/test)(\/|$)/;
 
 /** Tells the storefront to drop its cached copy. Best effort: a failure never breaks the save (the cache expires by itself within a minute anyway). */
 export async function pingStorefront(): Promise<void> {
