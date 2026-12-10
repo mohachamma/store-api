@@ -106,6 +106,44 @@ describe("look bundles", () => {
     expect((await api("GET", "/catalog/looks/00000000-0000-0000-0000-000000000000")).status).toBe(404);
   });
 
+  it("color versions: the admin saves photos with the color of each piece, the storefront gets them with dots", async () => {
+    const cur = (await admin("GET", "/admin/looks")).body.find((l: { id: string }) => l.id === lookId);
+    expect(cur.versions).toEqual([]);
+    const r = await admin("PUT", `/admin/looks/${lookId}`, {
+      imageUrl: cur.imageUrl, productIds: cur.productIds, productColors: ["denim", "cream"],
+      versions: [
+        { imageUrl: "https://img.example.com/uploads/winter-black.webp", colors: ["black", "cream"] },
+        { imageUrl: "https://img.example.com/uploads/winter-red.webp", colors: [null, "red"] },
+      ],
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.versions).toHaveLength(2);
+    expect(r.body.versions[0]).toMatchObject({ imageUrl: "https://img.example.com/uploads/winter-black.webp", colors: ["black", "cream"] });
+    expect(r.body.versions[1].colors).toEqual([null, "red"]);
+    // A PUT without versions keeps them.
+    const keep = await admin("PUT", `/admin/looks/${lookId}`, { imageUrl: cur.imageUrl, productIds: cur.productIds, productColors: ["denim", "cream"] });
+    expect(keep.body.versions).toHaveLength(2);
+
+    const slugs = (await api("GET", `/catalog/looks/${lookId}`)).body.items.map((i: { slug: string }) => i.slug);
+    {
+      const d = (await api("GET", `/catalog/looks/${lookId}?locale=fr`)).body;
+      expect(d.pieceColors).toEqual([
+        { slug: slugs[0], color: "denim", hex: "#4a6fa5" },
+        { slug: slugs[1], color: "cream", hex: "#f1e9d8" },
+      ]);
+      expect(d.versions).toHaveLength(2);
+      expect(d.versions[0]).toMatchObject({ image: { url: "https://img.example.com/uploads/winter-black.webp" }, colors: [{ slug: slugs[0], color: "black", hex: "#111111" }, { slug: slugs[1], color: "cream" }] });
+      expect(d.versions[1].colors).toEqual([{ slug: slugs[1], color: "red", hex: "#c0392b" }]);
+    }
+    const home = (await api("GET", "/catalog/home?locale=fr")).body.looks.find((x: { id: string }) => x.id === lookId);
+    expect(home.versions).toHaveLength(2);
+    expect(home.pieceColors).toHaveLength(2);
+
+    // An empty list removes them; the main colors go back as they were.
+    const cleared = await admin("PUT", `/admin/looks/${lookId}`, { imageUrl: cur.imageUrl, productIds: cur.productIds, productColors: cur.productColors, versions: [] });
+    expect(cleared.body.versions).toEqual([]);
+  });
+
   it("takes the percent off when every piece is in the cart, any size or color", async () => {
     const r = await quote([{ sku: TEE2, qty: 1 }, { sku: JACKET, qty: 1 }], { locale: "fr" });
     expect(r.status).toBe(200);

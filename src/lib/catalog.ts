@@ -159,13 +159,78 @@ export async function getLooks(db: Db, locale: Locale, collectionId: string | nu
       group by l.id order by l.sort_order, l.id limit 24`,
     [collectionId],
   );
-  return rows.map((l, i) => ({
-    id: l.id,
-    image: { url: imageUrl(l.image_path) ?? "", alt: pickOrNull(l.alt, locale) ?? pickOrNull(l.name, locale) ?? `Look ${i + 1}` },
-    name: pickOrNull(l.name, locale),
-    discountPercent: l.discount_percent === null ? null : Number(l.discount_percent),
-    productSlugs: l.slugs ?? [],
-  }));
+  const colors = await lookColorSets(db, rows.map((l) => l.id));
+  return rows.map((l, i) => {
+    const alt = pickOrNull(l.alt, locale) ?? pickOrNull(l.name, locale) ?? `Look ${i + 1}`;
+    return {
+      id: l.id,
+      image: { url: imageUrl(l.image_path) ?? "", alt },
+      name: pickOrNull(l.name, locale),
+      discountPercent: l.discount_percent === null ? null : Number(l.discount_percent),
+      productSlugs: l.slugs ?? [],
+      ...lookColorsOut(colors.get(l.id), alt),
+    };
+  });
+}
+
+export type LookPieceColor = { slug: string; color: string; hex: string | null };
+type LookColorSet = { pieceColors: LookPieceColor[]; versions: { id: string; image_path: string; colors: LookPieceColor[] }[] };
+
+/**
+ * The colors worn in each look's main photo (`pieceColors`) and its color versions (other photos of the same
+ * model in other colors). Only published pieces are listed, in the look's order; pieces without a color are left out.
+ * The dot color comes from the product's variant of that color (owner-chosen hex), else the common-name fallback.
+ */
+export async function lookColorSets(db: Db, lookIds: string[]): Promise<Map<string, LookColorSet>> {
+  const out = new Map<string, LookColorSet>();
+  if (!lookIds.length) return out;
+  const [pieces, versions] = await Promise.all([
+    db.query<{ look_id: string; product_id: string; slug: string; color: string | null }>(
+      `select lp.look_id, lp.product_id, p.slug, lp.color from public.look_products lp
+         join public.products p on p.id = lp.product_id and p.is_published
+        where lp.look_id = any($1::uuid[]) order by lp.look_id, lp.sort_order, p.id`,
+      [lookIds],
+    ),
+    db.query<{ id: string; look_id: string; image_path: string; colors: Record<string, string | null> | null }>(
+      `select id, look_id, image_path, colors from public.look_versions where look_id = any($1::uuid[]) order by look_id, sort_order, created_at, id`,
+      [lookIds],
+    ),
+  ]);
+  const productIds = [...new Set(pieces.map((p) => p.product_id))];
+  const hexRows = productIds.length
+    ? await db.query<{ product_id: string; color: string; color_hex: string }>(
+        `select distinct on (product_id, lower(color)) product_id, lower(color) as color, color_hex from public.product_variants
+          where product_id = any($1::uuid[]) and color_hex is not null order by product_id, lower(color), color_hex`,
+        [productIds],
+      )
+    : [];
+  const hexOf = new Map(hexRows.map((h) => [`${h.product_id}|${h.color}`, h.color_hex]));
+  const colorOut = (productId: string, slug: string, color: string | null | undefined): LookPieceColor | null => {
+    const c = color?.trim();
+    return c ? { slug, color: c, hex: swatchHex(c, hexOf.get(`${productId}|${c.toLowerCase()}`)) } : null;
+  };
+  for (const id of lookIds) {
+    const own = pieces.filter((p) => p.look_id === id);
+    out.set(id, {
+      pieceColors: own.map((p) => colorOut(p.product_id, p.slug, p.color)).filter((x): x is LookPieceColor => !!x),
+      versions: versions
+        .filter((v) => v.look_id === id)
+        .map((v) => ({
+          id: v.id,
+          image_path: v.image_path,
+          colors: own.map((p) => colorOut(p.product_id, p.slug, v.colors?.[p.product_id])).filter((x): x is LookPieceColor => !!x),
+        })),
+    });
+  }
+  return out;
+}
+
+/** Public `pieceColors` + `versions` of one look. */
+export function lookColorsOut(set: LookColorSet | undefined, alt: string) {
+  return {
+    pieceColors: set?.pieceColors ?? [],
+    versions: (set?.versions ?? []).map((v) => ({ id: v.id, image: { url: imageUrl(v.image_path) ?? "", alt }, colors: v.colors })),
+  };
 }
 
 /** Group summaries into rows, in the order categories first appear. */

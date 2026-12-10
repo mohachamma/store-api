@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
-import { getBrand, getBrands, getBrandsStrip, getCategoryCards, getLooks, getNewsletter, getOffers, getWhyUs, getSale, getSetting, groupRows, SIZE_RANK, SUMMARY_SQL, toSummary, type SummaryRow } from "../lib/catalog.js";
+import { getBrand, getBrands, getBrandsStrip, getCategoryCards, getLooks, lookColorSets, lookColorsOut, getNewsletter, getOffers, getWhyUs, getSale, getSetting, groupRows, SIZE_RANK, SUMMARY_SQL, toSummary, type SummaryRow } from "../lib/catalog.js";
 import { swatchHex } from "../lib/colors.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LocaleQuery, pick, pickOrNull } from "../lib/i18n.js";
@@ -58,6 +58,32 @@ const ProductSchema = ProductSummarySchema.extend({
   variants: z.array(VariantSchema),
 }).openapi("Product");
 
+const LookPieceColorSchema = z
+  .object({
+    /** The piece (product slug). */
+    slug: z.string(),
+    /** Color key as worn in the photo ("black", or the owner's own name). */
+    color: z.string(),
+    /** Dot color (null = unknown: show a neutral dot). */
+    hex: z.string().nullable(),
+  })
+  .openapi("LookPieceColor");
+const LookVersionSchema = z
+  .object({
+    id: z.string().uuid(),
+    /** The same model wearing the pieces in other colors. */
+    image: ImageSchema,
+    /** Color of each piece in this photo (pieces without a color are left out). */
+    colors: z.array(LookPieceColorSchema),
+  })
+  .openapi("LookVersion");
+const lookColorFields = {
+  /** Colors worn in the main photo (same shape as a version's colors). */
+  pieceColors: z.array(LookPieceColorSchema),
+  /** Other photos of the same look in other colors: picking those colors swaps the photo. */
+  versions: z.array(LookVersionSchema),
+};
+
 const LookSchema = z
   .object({
     id: z.string().uuid(),
@@ -67,6 +93,7 @@ const LookSchema = z
     /** Percent off when every piece of the look is in the cart (null = no bundle price). */
     discountPercent: z.number().int().nullable(),
     productSlugs: z.array(z.string()),
+    ...lookColorFields,
   })
   .openapi("Look");
 const LookDetailSchema = z
@@ -77,6 +104,7 @@ const LookDetailSchema = z
     discountPercent: z.number().int().nullable(),
     /** The pieces in the owner's order (published only), each with its sizes/colors, and the color worn in the photo. */
     items: z.array(ProductSummarySchema.extend({ variants: z.array(VariantSchema), lookColor: z.string().nullable() })),
+    ...lookColorFields,
   })
   .openapi("LookDetail");
 const CategoryRowSchema = z.object({ category: CategorySchema, products: z.array(ProductSummarySchema) }).openapi("CategoryRow");
@@ -505,10 +533,13 @@ catalogRoutes.openapi(
         )
       : [];
     const name = pickOrNull(look.name, locale);
+    const alt = pickOrNull(look.alt, locale) ?? name ?? "Look";
+    const colors = (await lookColorSets(db, [look.id])).get(look.id);
     return c.json(
       {
         id: look.id,
-        image: { url: imageUrl(look.image_path) ?? "", alt: pickOrNull(look.alt, locale) ?? name ?? "Look" },
+        image: { url: imageUrl(look.image_path) ?? "", alt },
+        ...lookColorsOut(colors, alt),
         name,
         discountPercent: look.discount_percent === null ? null : Number(look.discount_percent),
         items: rows.map((r) => ({

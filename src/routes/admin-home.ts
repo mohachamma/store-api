@@ -133,6 +133,8 @@ const AdminLook = z
     productColors: z.array(z.string().nullable()),
     /** Sum of the pieces' lowest prices (published pieces only), to show the bundle price and saving. */
     piecesTotal: z.number().int(),
+    /** Other photos of the same model in other colors; `colors` follows productIds (null = not set). */
+    versions: z.array(z.object({ id: z.string().uuid(), imageUrl: z.string(), colors: z.array(z.string().nullable()) })),
     isPublished: z.boolean(),
   })
   .openapi("AdminLook");
@@ -148,17 +150,27 @@ const LookInput = z
     productIds: z.array(z.string().uuid()).max(12).default([]),
     /** Optional color per piece, same order as productIds (replaced together with the products). */
     productColors: z.array(z.string().trim().max(40).nullable()).max(12).optional(),
+    /** Color versions (≤12): each photo + the color of each piece (same order as productIds). Omitted on PUT = unchanged; else replaces all. */
+    versions: z
+      .array(z.object({
+        imageUrl: z.string().min(1).max(1000).refine((v) => !v.startsWith("data:"), "Inline images are not allowed; upload the file"),
+        colors: z.array(z.string().trim().max(40).nullable()).max(12).default([]),
+      }))
+      .max(12)
+      .optional(),
     isPublished: z.boolean().default(true),
   })
   .superRefine((o, ctx) => { if (o.name && needsArabic(o.name)) ctx.addIssue({ code: "custom", path: ["name", "ar"], message: "Arabic text is required when another language is filled" }); })
   .openapi("LookInput");
-type LookRow = { id: string; image_path: string; alt: unknown; name: unknown; discount_percent: number | null; collection_id: string | null; is_published: boolean; product_ids: string[] | null; product_colors: (string | null)[] | null; pieces_total: number | null };
+type LookRow = { id: string; image_path: string; alt: unknown; name: unknown; discount_percent: number | null; collection_id: string | null; is_published: boolean; product_ids: string[] | null; product_colors: (string | null)[] | null; pieces_total: number | null; versions: { id: string; image_path: string; colors: Record<string, string | null> | null }[] | null };
 const LOOK_SELECT = `select l.id, l.image_path, l.alt, l.name, l.discount_percent, l.collection_id, l.is_published,
          (select array_agg(lp.product_id order by lp.sort_order) from public.look_products lp where lp.look_id = l.id) as product_ids,
          (select array_agg(lp.color order by lp.sort_order) from public.look_products lp where lp.look_id = l.id) as product_colors,
          (select sum(m.price)::int from public.look_products lp join public.products p on p.id = lp.product_id and p.is_published
             cross join lateral (select min(v.price) as price from public.product_variants v where v.product_id = p.id) m
-           where lp.look_id = l.id) as pieces_total
+           where lp.look_id = l.id) as pieces_total,
+         (select jsonb_agg(jsonb_build_object('id', v.id, 'image_path', v.image_path, 'colors', v.colors) order by v.sort_order, v.created_at, v.id)
+            from public.look_versions v where v.look_id = l.id) as versions
     from public.looks l`;
 const lookOut = (r: LookRow) => ({
   id: r.id,
@@ -170,6 +182,11 @@ const lookOut = (r: LookRow) => ({
   productIds: r.product_ids ?? [],
   productColors: (r.product_ids ?? []).map((_, i) => r.product_colors?.[i] ?? null),
   piecesTotal: Number(r.pieces_total ?? 0),
+  versions: (r.versions ?? []).map((v) => ({
+    id: v.id,
+    imageUrl: imageUrl(v.image_path)!,
+    colors: (r.product_ids ?? []).map((pid) => v.colors?.[pid] ?? null),
+  })),
   isPublished: r.is_published,
 });
 
@@ -203,6 +220,14 @@ const saveLook = (db: Db, id: string | null, b: z.infer<typeof LookInput>) =>
          select $1, x.id, x.ord - 1, ($3::text[])[x.ord] from unnest($2::uuid[]) with ordinality as x(id, ord)`,
         [lid, ids, ids.map((i) => colorOf.get(i) ?? null)],
       );
+    }
+    if (b.versions) {
+      await q.query(`delete from public.look_versions where look_id = $1`, [lid]);
+      for (const [i, v] of b.versions.entries()) {
+        const colors: Record<string, string> = {};
+        b.productIds.forEach((pid, k) => { const c = v.colors[k]?.trim(); if (c && !(pid in colors)) colors[pid] = c; });
+        await q.query(`insert into public.look_versions (look_id, image_path, colors, sort_order) values ($1, $2, $3::jsonb, $4)`, [lid, toStoredPath(v.imageUrl), JSON.stringify(colors), i]);
+      }
     }
     return (await q.query<LookRow>(`${LOOK_SELECT} where l.id = $1`, [lid]))[0]!;
   });
