@@ -4,6 +4,7 @@ import { LocaleQuery } from "../lib/i18n.js";
 import { optionalUserId } from "../lib/auth.js";
 import { AttributionSchema, cleanAttribution } from "../lib/attribution.js";
 import { getSetting } from "../lib/catalog.js";
+import { AdMatchInput, sendPurchase, trustedClientUa } from "../lib/ad-events.js";
 import { ipKey, trustedClientIp } from "../lib/fingerprint.js";
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
 import { computeQuote, createOrder } from "../lib/orders.js";
@@ -58,6 +59,8 @@ const CreateOrderBody = PricingInput.extend({
   }),
   /** "cod" = cash on delivery; "chargily" = CIB / Edahabia card payment (only when `GET /payments/methods` says it is available). */
   paymentMethod: z.enum(["cod", "chargily"]).default("cod"),
+  /** Ad cookies and click ids for the Meta / TikTok server APIs (only used when `consent` is true). */
+  adMatch: AdMatchInput.optional(),
   /** Language of the payment page and of the page the customer returns to. */
   locale: LocaleQuery.default("ar"),
   /** Which ad the customer came from (UTM tags kept by the storefront). Optional; never trusted for prices. */
@@ -148,7 +151,9 @@ orderRoutes.openapi(
     const pay = c.get("payment");
     if (b.paymentMethod === "chargily" && !pay.configured()) throw new ApiError(422, "payment_unavailable", "Card payment is not available right now");
     const customerId = await optionalUserId(c.req.header("authorization"), db);
-    const r = await createOrder(db, { customerId, items: b.items, wilayaCode: b.wilayaCode, deliveryType: b.deliveryType, discountCode: b.discountCode, customer: b.customer, paymentMethod: b.paymentMethod, locale: b.locale, attribution: cleanAttribution(b.attribution), ipKey: ipKey(trustedClientIp({ get: (n) => c.req.header(n) })) });
+    const headers = { get: (n: string) => c.req.header(n) };
+    const clientIp = trustedClientIp(headers);
+    const r = await createOrder(db, { customerId, items: b.items, wilayaCode: b.wilayaCode, deliveryType: b.deliveryType, discountCode: b.discountCode, customer: b.customer, paymentMethod: b.paymentMethod, locale: b.locale, attribution: cleanAttribution(b.attribution), ipKey: ipKey(clientIp), adMatch: b.adMatch, client: { ip: clientIp, ua: trustedClientUa(headers) } });
     let checkoutUrl: string | null = null;
     if (b.paymentMethod === "chargily") {
       try {
@@ -162,6 +167,8 @@ orderRoutes.openapi(
         throw new ApiError(502, "payment_failed", "Could not start the card payment. Please try again or choose cash on delivery.");
       }
     }
+    // Purchase sent to the ad platforms now when the owner chose "when the order is placed" (never blocks the order).
+    await sendPurchase(db, r.orderId, "placed");
     return c.json(
       { orderNumber: r.orderNumber, token: r.token, status: "pending" as const, paymentMethod: b.paymentMethod, checkoutUrl, subtotal: r.quote.subtotal, shippingFee: r.quote.shippingFee, discountTotal: r.quote.discountTotal, total: r.quote.total },
       200,

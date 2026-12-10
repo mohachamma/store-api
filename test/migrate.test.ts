@@ -29,7 +29,7 @@ describe("migration runner", () => {
     expect(await applyMigrations(target, real)).toEqual([]); // second run: nothing to do
     expect((await pg.query<{ rowsecurity: boolean }>(`select rowsecurity from pg_tables where tablename = 'app_migrations'`)).rows[0]!.rowsecurity).toBe(true);
     await pg.close();
-  });
+  }, 30_000); // runs every migration on a fresh database: slow when the whole suite runs in parallel
 
   it("a new migration is applied on the next run", async () => {
     const { pg, target } = await blank();

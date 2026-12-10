@@ -1,3 +1,5 @@
+import type { z } from "@hono/zod-openapi";
+import { buildAdMatch, type AdMatch, type AdMatchInput } from "./ad-events.js";
 import type { Db, Query } from "./db.js";
 import { ApiError } from "./errors.js";
 import { phoneKey } from "./fingerprint.js";
@@ -81,6 +83,8 @@ export function normalizePhone(raw: string): string | null {
   else if (p.startsWith("213") && p.length === 12) p = "0" + p.slice(3);
   return /^0[2-7]\d{7,8}$/.test(p) ? p : null;
 }
+
+const adMatchJson = (m: AdMatch | null) => (m ? JSON.stringify(m) : null);
 
 /** International form for wa.me links: 0550123456 → 213550123456 */
 export const toWhatsappNumber = (local: string) => "213" + local.replace(/^0/, "");
@@ -191,7 +195,7 @@ export interface CustomerInput {
 }
 
 /** Creates a pending cash-on-delivery order atomically: stock is reserved, the discount counted, an admin event emitted. */
-export async function createOrder(db: Db, input: OrderInput & { customer: CustomerInput; paymentMethod: "cod" | "chargily"; customerId?: string | null; locale?: "ar" | "fr" | "en"; attribution?: { source: string | null; medium: string | null; campaign: string | null; content: string | null }; ipKey?: string | null }) {
+export async function createOrder(db: Db, input: OrderInput & { customer: CustomerInput; paymentMethod: "cod" | "chargily"; customerId?: string | null; locale?: "ar" | "fr" | "en"; attribution?: { source: string | null; medium: string | null; campaign: string | null; content: string | null }; ipKey?: string | null; adMatch?: z.infer<typeof AdMatchInput>; client?: { ip: string | null; ua: string | null } }) {
   const phone = normalizePhone(input.customer.phone);
   if (!phone) throw new ApiError(422, "invalid_phone", "Enter a valid Algerian phone number");
 
@@ -223,10 +227,11 @@ export async function createOrder(db: Db, input: OrderInput & { customer: Custom
     const order = (
       await q.query<{ id: string; order_number: string; public_token: string }>(
         `insert into public.orders (customer_id, payment_method, payment_status, delivery_type, wilaya_code, discount_code_id, subtotal, shipping_fee, discount_total, total,
-                                    customer_name, customer_phone, commune_id, address, locale, ad_source, ad_medium, ad_campaign, ad_content, phone_key, ip_key, look_discount, look_bundles)
-         values ($14, $1, $13, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $15, $16, $17, $18, $19, $20, $21, $22, $23::jsonb) returning id, order_number, public_token`,
+                                    customer_name, customer_phone, commune_id, address, locale, ad_source, ad_medium, ad_campaign, ad_content, phone_key, ip_key, look_discount, look_bundles, ad_match)
+         values ($14, $1, $13, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $15, $16, $17, $18, $19, $20, $21, $22, $23::jsonb, $24::jsonb) returning id, order_number, public_token`,
         [input.paymentMethod, input.deliveryType, input.wilayaCode, quote.discount?.id ?? null, quote.subtotal, quote.shippingFee, quote.discountTotal, quote.total,
-         input.customer.name.trim(), phone, input.customer.communeId, input.customer.address.trim(), input.paymentMethod === "chargily" ? "pending" : "unpaid", input.customerId ?? null, input.locale ?? "ar", input.attribution?.source ?? null, input.attribution?.medium ?? null, input.attribution?.campaign ?? null, input.attribution?.content ?? null, phoneKey(phone), input.ipKey ?? null, quote.lookDiscount, quote.looks.length ? JSON.stringify(quote.looks) : null],
+         input.customer.name.trim(), phone, input.customer.communeId, input.customer.address.trim(), input.paymentMethod === "chargily" ? "pending" : "unpaid", input.customerId ?? null, input.locale ?? "ar", input.attribution?.source ?? null, input.attribution?.medium ?? null, input.attribution?.campaign ?? null, input.attribution?.content ?? null, phoneKey(phone), input.ipKey ?? null, quote.lookDiscount, quote.looks.length ? JSON.stringify(quote.looks) : null,
+         adMatchJson(buildAdMatch(input.adMatch, phone, phoneKey(phone), input.client ?? { ip: null, ua: null }))],
       )
     )[0]!;
     for (const l of quote.lines) {
@@ -241,6 +246,6 @@ export async function createOrder(db: Db, input: OrderInput & { customer: Custom
       `update public.orders set delivery_cost = (select case when $2 = 'desk' then desk_cost else home_cost end from public.wilayas where code = $3) where id = $1`,
       [order.id, input.deliveryType, input.wilayaCode],
     );
-    return { orderNumber: Number(order.order_number), token: order.public_token, quote };
+    return { orderId: order.id, orderNumber: Number(order.order_number), token: order.public_token, quote };
   });
 }

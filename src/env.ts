@@ -49,6 +49,10 @@ const EnvSchema = z.object({
   FINGERPRINT_SECRET: z.string().min(32).optional(),
   /** Shared with the storefront, which forwards the visitor's IP address with it (otherwise the API only sees the storefront's server). Secret. */
   STOREFRONT_SECRET: z.string().min(16).optional(),
+  /** Meta Conversions API access token (Events Manager → your dataset → Settings → Conversions API → Generate access token). Secret. */
+  META_CAPI_TOKEN: z.string().min(20).optional(),
+  /** TikTok Events API access token (TikTok Ads Manager → Events → your pixel → Settings → Generate access token). Secret. */
+  TIKTOK_EVENTS_TOKEN: z.string().min(20).optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

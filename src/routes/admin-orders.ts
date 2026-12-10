@@ -6,6 +6,13 @@ import { getActiveProviderId } from "../lib/delivery/index.js";
 import { buyerHistory, risksFor } from "../lib/buyers.js";
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
 import { moveOrder } from "../lib/order-status.js";
+import { sendPurchase, type AdEvents } from "../lib/ad-events.js";
+
+const adEventsOut = (pending: boolean, e: AdEvents | null) => {
+  if (!pending && !e) return null;
+  const one = (x: AdEvents["meta"]) => (x ? { status: x.status, at: x.at, error: x.error ?? null } : null);
+  return { meta: one(e?.meta), tiktok: one(e?.tiktok) };
+};
 import { toWhatsappNumber } from "../lib/orders.js";
 import { loadMessages, orderPageUrl, render, waLink } from "../lib/whatsapp.js";
 import { getEnv } from "../env.js";
@@ -65,6 +72,14 @@ const OrderDetail = OrderRow.extend({
   customer: z.object({ name: z.string(), phone: z.string(), commune: z.string(), daira: z.string().nullable(), address: z.string(), whatsappUrl: z.string(), whatsappAskUrl: z.string(), telUrl: z.string() }).nullable(),
   /** The buyer's history by phone fingerprint (no phone number is kept). Null when the order has no fingerprint (orders before this feature, or FINGERPRINT_SECRET not set). */
   buyer: z.object({ code: z.string(), previousOrders: z.number().int(), delivered: z.number().int(), returned: z.number().int(), cancelled: z.number().int(), risk: z.enum(["loyal", "watch", "high"]).nullable(), sameConnectionOthers: z.number().int() }).nullable(),
+  /**
+   * The purchase sent to the ad platforms (Meta / TikTok server APIs). null = nothing to send (no ad consent, or an order
+   * from before this feature); a platform at null = not sent yet (waiting for the moment the owner chose) or not set up.
+   */
+  adEvents: z.object({
+    meta: z.object({ status: z.enum(["sent", "failed"]), at: z.string(), error: z.string().nullable() }).nullable(),
+    tiktok: z.object({ status: z.enum(["sent", "failed"]), at: z.string(), error: z.string().nullable() }).nullable(),
+  }).nullable(),
   whatsappTrackingUrl: z.string().nullable().openapi({ description: "Only in the answer to 'confirm': a WhatsApp link with the tracking number and page already typed for the customer (his phone is erased right after, so this is the only chance)" }),
 }).openapi("AdminOrderDetail");
 
@@ -141,10 +156,10 @@ adminOrderRoutes.openapi(
 
 async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id: string, locale: Locale, whatsappTrackingUrl: string | null = null) {
   const db = c.get("db");
-  const r = (await db.query<Row & { order_locale: Locale; subtotal: number; shipping_fee: number; discount_total: number; look_discount: number; look_bundles: { name: string | null; percent: number; sets: number; amount: number }[] | null; code: string | null; delivery_company: string | null; delivery_status: string | null; confirmed_at: unknown; address: string | null; commune_ar: string | null; commune_fr: string | null; daira_ar: string | null; daira_fr: string | null }>(
+  const r = (await db.query<Row & { order_locale: Locale; subtotal: number; shipping_fee: number; discount_total: number; look_discount: number; ad_match: unknown; ad_events: AdEvents | null; look_bundles: { name: string | null; percent: number; sets: number; amount: number }[] | null; code: string | null; delivery_company: string | null; delivery_status: string | null; confirmed_at: unknown; address: string | null; commune_ar: string | null; commune_fr: string | null; daira_ar: string | null; daira_fr: string | null }>(
     `select o.id, o.order_number, o.status, o.payment_method, o.payment_status, o.delivery_type, o.wilaya_code, w.name_ar, w.name_fr, o.total,
             (select coalesce(sum(i.quantity), 0)::int from public.order_items i where i.order_id = o.id) as item_count,
-            o.tracking_number, o.created_at, o.customer_name, o.customer_phone, o.ad_source, o.ad_medium, o.ad_campaign, o.ad_content, o.phone_key, o.subtotal, o.shipping_fee, o.discount_total, o.look_discount, o.look_bundles, d.code,
+            o.tracking_number, o.created_at, o.customer_name, o.customer_phone, o.ad_source, o.ad_medium, o.ad_campaign, o.ad_content, o.phone_key, o.subtotal, o.shipping_fee, o.discount_total, o.look_discount, o.look_bundles, (o.ad_match is not null) as ad_match, o.ad_events, d.code,
             o.locale as order_locale, o.delivery_company, o.delivery_status, o.confirmed_at, o.address, cm.name_ar as commune_ar, cm.name_fr as commune_fr, cm.daira_ar, cm.daira_fr
        from public.orders o join public.wilayas w on w.code = o.wilaya_code
        left join public.discount_codes d on d.id = o.discount_code_id
@@ -161,7 +176,7 @@ async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id
   const ask = pending ? render((await loadMessages(db)).ask[r.order_locale], { name: r.customer_name, number: r.order_number, total: `${Number(r.total)} ${r.order_locale === "ar" ? "دج" : "DA"}` }) : "";
   return {
     ...rowOut(r, locale),
-    subtotal: Number(r.subtotal), shippingFee: Number(r.shipping_fee), discountTotal: Number(r.discount_total), lookDiscount: Number(r.look_discount), looks: (r.look_bundles ?? []).map((b) => ({ name: b.name ?? null, percent: Number(b.percent), sets: Number(b.sets), amount: Number(b.amount) })), discountCode: r.code,
+    subtotal: Number(r.subtotal), shippingFee: Number(r.shipping_fee), discountTotal: Number(r.discount_total), lookDiscount: Number(r.look_discount), adEvents: adEventsOut(r.ad_match === true, r.ad_events), looks: (r.look_bundles ?? []).map((b) => ({ name: b.name ?? null, percent: Number(b.percent), sets: Number(b.sets), amount: Number(b.amount) })), discountCode: r.code,
     deliveryCompany: r.delivery_company, deliveryStatus: r.delivery_status, carrierTrackingUrl: await carrierTrackingUrl(db, r.delivery_company, r.tracking_number), confirmedAt: iso(r.confirmed_at),
     items: items.map((i) => ({ id: i.id, name: i.product_name, size: i.size, color: i.color, unitPrice: Number(i.unit_price), quantity: Number(i.quantity), lineTotal: Number(i.line_total) })),
     customer: pending
@@ -250,11 +265,13 @@ adminOrderRoutes.openapi(
         await provider.cancelParcel(tracking).catch(() => undefined);
         throw e;
       }
+      await sendPurchase(db, id, "confirmed");
       return c.json(await loadDetail(c, id, c.req.valid("query").locale, trackingUrl), 200);
     }
     // Manual tracking number: saved and personal data erased atomically in the database function.
     const trackingUrl = await trackingWhatsapp(db, id, tracking, company);
     await db.query(`select public.confirm_order($1, $2, $3, $4)`, [id, company, tracking, status]);
+    await sendPurchase(db, id, "confirmed");
     return c.json(await loadDetail(c, id, c.req.valid("query").locale, trackingUrl), 200);
   },
 );
@@ -285,6 +302,7 @@ adminOrderRoutes.openapi(
         await moveOrder(q, id, status as "shipped" | "delivered" | "returned", FLOW[status]!);
       }
     });
+    if (status === "delivered") await sendPurchase(db, id, "delivered");
     return c.json(await loadDetail(c, id, c.req.valid("query").locale), 200);
   },
 );

@@ -34,6 +34,8 @@ const AdminCategory = z
     parentId: z.string().uuid().nullable(),
     /** 0 for a top-level category, 1 for its sub-categories… The list is in tree order (each category right before its sub-categories). */
     depth: z.number().int(),
+    /** Size guide of the category (its sub-categories and products use it unless they have their own; null = none / inherited). */
+    sizeGuideId: z.string().uuid().nullable(),
   })
   .openapi("AdminCategory");
 const CategoryInput = z
@@ -43,10 +45,12 @@ const CategoryInput = z
     isActive: z.boolean().default(true),
     /** null = top level; omitted on an edit = unchanged. */
     parentId: z.string().uuid().nullable().optional(),
+    /** null = none (inherited from the category above); omitted on an edit = unchanged. */
+    sizeGuideId: z.string().uuid().nullable().optional(),
   })
   .openapi("CategoryInput");
-type CatRow = { id: string; slug: string; name: unknown; image_path: string | null; is_active: boolean; n: number; parent_id: string | null; sort_order: number; created_at: string };
-const CAT_SELECT = `select c.id, c.slug, c.name, c.image_path, c.is_active, c.parent_id, c.sort_order, c.created_at, (select count(*)::int from public.products p where p.category_id = c.id) as n from public.categories c`;
+type CatRow = { id: string; slug: string; name: unknown; image_path: string | null; is_active: boolean; n: number; parent_id: string | null; sort_order: number; created_at: string; size_guide_id: string | null };
+const CAT_SELECT = `select c.id, c.slug, c.name, c.image_path, c.is_active, c.parent_id, c.sort_order, c.created_at, c.size_guide_id, (select count(*)::int from public.products p where p.category_id = c.id) as n from public.categories c`;
 const MAX_DEPTH = 3; // Vestes (0) > Doudounes (1) > … (2) > … (3)
 
 /** Categories in tree order with their depth. */
@@ -67,7 +71,7 @@ function treeOrder(rows: CatRow[]) {
   walk(null, 0);
   return out;
 }
-const catOut = (r: CatRow & { depth: number }) => ({ id: r.id, slug: r.slug, name: full(r.name), imageUrl: imageUrl(r.image_path), isActive: r.is_active, productCount: Number(r.n), parentId: r.parent_id, depth: r.depth });
+const catOut = (r: CatRow & { depth: number }) => ({ id: r.id, slug: r.slug, name: full(r.name), imageUrl: imageUrl(r.image_path), isActive: r.is_active, productCount: Number(r.n), parentId: r.parent_id, depth: r.depth, sizeGuideId: r.size_guide_id });
 async function allCategories(q: import("../lib/db.js").Query) {
   return treeOrder(await q.query<CatRow>(`${CAT_SELECT} order by c.sort_order, c.created_at, c.id`));
 }
@@ -100,6 +104,10 @@ async function checkParent(q: import("../lib/db.js").Query, id: string | null, p
   if (depth + height > MAX_DEPTH) throw new ApiError(422, "category_too_deep", `At most ${MAX_DEPTH + 1} levels of categories`);
 }
 
+async function checkGuide(q: import("../lib/db.js").Query, id: string | null | undefined) {
+  if (id && !(await q.query(`select 1 from public.size_guides where id = $1`, [id])).length) throw new ApiError(422, "unknown_size_guide", "The size guide does not exist");
+}
+
 adminCatalogRoutes.openapi(
   createRoute({ method: "get", path: "/admin/categories", tags: ["Admin"], security, summary: "All categories (including hidden) in tree order: each category comes right before its sub-categories", responses: { 200: json(z.array(AdminCategory), "OK"), ...errors } }),
   async (c) => c.json((await allCategories(c.get("db"))).map(catOut), 200),
@@ -111,11 +119,12 @@ adminCatalogRoutes.openapi(
     const db = c.get("db");
     const id = await db.tx(async (q) => {
       await checkParent(q, null, b.parentId ?? null);
+      await checkGuide(q, b.sizeGuideId);
       const slug = await uniqueSlug(q, "categories", slugify(slugSource(b.name), "category"));
       const r = await q.query<{ id: string }>(
-        `insert into public.categories (slug, name, image_path, is_active, parent_id, sort_order)
-         values ($1, $2::jsonb, $3, $4, $5, coalesce((select max(sort_order) + 1 from public.categories), 0)) returning id`,
-        [slug, toJson(b.name), toStoredPath(b.imageUrl), b.isActive, b.parentId ?? null],
+        `insert into public.categories (slug, name, image_path, is_active, parent_id, size_guide_id, sort_order)
+         values ($1, $2::jsonb, $3, $4, $5, $6, coalesce((select max(sort_order) + 1 from public.categories), 0)) returning id`,
+        [slug, toJson(b.name), toStoredPath(b.imageUrl), b.isActive, b.parentId ?? null, b.sizeGuideId ?? null],
       );
       return r[0]!.id;
     });
@@ -131,6 +140,10 @@ adminCatalogRoutes.openapi(
     await db.tx(async (q) => {
       if (!(await q.query(`select 1 from public.categories where id = $1 for update`, [id])).length) throw new ApiError(404, "not_found", "Category not found");
       if (b.parentId !== undefined) await checkParent(q, id, b.parentId);
+      if (b.sizeGuideId !== undefined) {
+        await checkGuide(q, b.sizeGuideId);
+        await q.query(`update public.categories set size_guide_id = $2 where id = $1`, [id, b.sizeGuideId]);
+      }
       await q.query(
         `update public.categories set name = $2::jsonb, image_path = $3, is_active = $4,
                 parent_id = case when $5::boolean then $6::uuid else parent_id end,
@@ -265,6 +278,8 @@ const ProductInput = z
     /** Optional, same length and order as `images`: the color name each photo belongs to (null = every color). */
     imageColors: z.array(z.string().trim().max(40).nullable()).max(10).optional(),
     variants: z.array(VariantInput).max(60).default([]),
+    /** The product's own size guide (null = the one of its category); omitted on an edit = unchanged. */
+    sizeGuideId: z.string().uuid().nullable().optional(),
   })
   .superRefine((p, ctx) => {
     const seen = new Set<string>();
@@ -289,6 +304,8 @@ const ProductDetail = z
     isPublished: z.boolean(),
     isNew: z.boolean(),
     audience: z.enum(AUDIENCES),
+    /** Own size guide (null = the category's). */
+    sizeGuideId: z.string().uuid().nullable(),
     images: z.array(z.object({ url: z.string(), color: z.string().nullable() })),
     variants: z.array(z.object({ id: z.string().uuid(), size: z.string(), color: z.string(), colorHex: z.string().nullable(), sku: z.string().nullable(), stock: z.number().int(), price: z.number().int(), compareAtPrice: z.number().int().nullable(), costPrice: z.number().int().nullable() })),
   })
@@ -315,8 +332,8 @@ const ProductRow = z
   .openapi("AdminProductRow");
 
 async function loadProduct(q: import("../lib/db.js").Query, id: string) {
-  const p = (await q.query<{ id: string; slug: string; name: unknown; description: unknown; category_id: string; brand_id: string | null; is_published: boolean; is_new: boolean; audience: Audience }>(
-    `select id, slug, name, description, category_id, brand_id, is_published, is_new, audience from public.products where id = $1`, [id]))[0];
+  const p = (await q.query<{ id: string; slug: string; name: unknown; description: unknown; category_id: string; brand_id: string | null; is_published: boolean; is_new: boolean; audience: Audience; size_guide_id: string | null }>(
+    `select id, slug, name, description, category_id, brand_id, is_published, is_new, audience, size_guide_id from public.products where id = $1`, [id]))[0];
   if (!p) throw new ApiError(404, "not_found", "Product not found");
   const [images, variants] = await Promise.all([
     q.query<{ path: string; color: string | null }>(`select path, color from public.product_images where product_id = $1 order by sort_order, id`, [id]),
@@ -325,7 +342,7 @@ async function loadProduct(q: import("../lib/db.js").Query, id: string) {
         order by coalesce(array_position(array['XXS','XS','S','M','L','XL','XXL','XXXL'], v.size), 100), v.size, v.color`, [id]),
   ]);
   return {
-    id: p.id, slug: p.slug, name: full(p.name), description: full(p.description), categoryId: p.category_id, brandId: p.brand_id, isPublished: p.is_published, isNew: p.is_new, audience: p.audience,
+    id: p.id, slug: p.slug, name: full(p.name), description: full(p.description), categoryId: p.category_id, brandId: p.brand_id, isPublished: p.is_published, isNew: p.is_new, audience: p.audience, sizeGuideId: p.size_guide_id,
     images: images.map((i) => ({ url: imageUrl(i.path) ?? "", color: i.color })),
     variants: variants.map((v) => ({ id: v.id, size: v.size, color: v.color, colorHex: v.color_hex, sku: v.sku, stock: Number(v.stock), price: Number(v.price), compareAtPrice: v.compare_at_price ? Number(v.compare_at_price) : null, costPrice: v.cost_price === null ? null : Number(v.cost_price) })),
   };
@@ -335,6 +352,7 @@ async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: 
   const pid = await db.tx(async (q) => {
     if (!(await q.query(`select 1 from public.categories where id = $1`, [b.categoryId])).length) throw new ApiError(422, "unknown_category", "The category does not exist");
     if (b.brandId && !(await q.query(`select 1 from public.brands where id = $1`, [b.brandId])).length) throw new ApiError(422, "unknown_brand", "The brand does not exist");
+    await checkGuide(q, b.sizeGuideId);
     let productId = id;
     if (productId) {
       const r = await q.query(
@@ -349,6 +367,7 @@ async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: 
         [slug, toJson(b.name), toJson(b.description), b.categoryId, b.brandId, b.isPublished, b.isNew, b.audience],
       ))[0]!.id;
     }
+    if (b.sizeGuideId !== undefined) await q.query(`update public.products set size_guide_id = $2 where id = $1`, [productId, b.sizeGuideId]);
     // Images: replaced in the given order.
     await q.query(`delete from public.product_images where product_id = $1`, [productId]);
     for (const [i, url] of b.images.entries()) {
