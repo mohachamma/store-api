@@ -2,7 +2,7 @@ import type { Query } from "./db.js";
 import type { Locale } from "./i18n.js";
 import { toWhatsappNumber } from "./orders.js";
 
-export const MESSAGE_KEYS = ["ask", "confirm", "tracking"] as const;
+export const MESSAGE_KEYS = ["ask", "confirm", "tracking", "backInStock"] as const;
 export type MessageKey = (typeof MESSAGE_KEYS)[number];
 export type Messages = Record<MessageKey, Record<Locale, string>>;
 
@@ -12,6 +12,7 @@ export type Messages = Record<MessageKey, Record<Locale, string>>;
  *  - ask:      the store writes to the customer to ask him to confirm the order
  *  - confirm:  the customer writes to the store to confirm (button on the order page)
  *  - tracking: the store sends the tracking number and link after approving the order
+ *  - backInStock: the store tells a visitor that the size he asked for is back ({product} {size} {color} {link} = product page)
  */
 export const DEFAULT_MESSAGES: Messages = {
   ask: {
@@ -28,6 +29,11 @@ export const DEFAULT_MESSAGES: Messages = {
     ar: "تم تأكيد طلبك رقم #{number} ✅\nرقم التتبع: {tracking}\nتابع طلبك من هنا: {link}",
     fr: "Votre commande n°{number} est confirmée ✅\nNuméro de suivi : {tracking}\nSuivez-la ici : {link}",
     en: "Your order #{number} is confirmed ✅\nTracking number: {tracking}\nFollow it here: {link}",
+  },
+  backInStock: {
+    ar: "مرحباً 👋\nالمقاس الذي طلبته عاد إلى المخزون: {product} — المقاس {size} {color}\nالكمية محدودة، اطلبه من هنا: {link}",
+    fr: "Bonjour 👋\nLa taille que vous attendiez est de retour : {product} — taille {size} {color}\nQuantité limitée, commandez ici : {link}",
+    en: "Hello 👋\nThe size you asked for is back in stock: {product} — size {size} {color}\nLimited quantity, order here: {link}",
   },
 };
 

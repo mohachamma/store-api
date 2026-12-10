@@ -5,7 +5,7 @@ import { sendPurchase } from "../lib/ad-events.js";
 import { syncTracking } from "../lib/tracking.js";
 import type { AppEnv } from "../lib/types.js";
 
-const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int() }).openapi("CleanupResult");
+const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int(), stockAlertsExpired: z.number().int() }).openapi("CleanupResult");
 
 export const cronRoutes = new OpenAPIHono<AppEnv>();
 
@@ -48,6 +48,8 @@ cronRoutes.openapi(
     );
     for (const o of retry) await sendPurchase(db, o.id, "retry");
     const erased = await db.query<{ id: string }>(`update public.orders set ad_match = null where ad_match is not null and created_at < now() - interval '30 days' returning id`);
-    return c.json({ expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length }, 200);
+    // Back-in-stock requests nobody answered within 90 days: the phone number goes away with them.
+    const alerts = await db.query<{ id: string }>(`delete from public.stock_alerts where notified_at is null and created_at < now() - interval '90 days' returning id`);
+    return c.json({ expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length }, 200);
   },
 );

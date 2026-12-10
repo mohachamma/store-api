@@ -32,3 +32,17 @@ export function swatchHex(name: string, explicit: string | null | undefined): st
   const key = name.trim().toLowerCase();
   return NAMED[key] ?? null;
 }
+
+/** Common color keys in the customer's language, for message texts (other names are kept as typed). */
+const WORDS: Record<string, [string, string, string]> = {
+  black: ["أسود", "noir", "black"], white: ["أبيض", "blanc", "white"], cream: ["كريمي", "crème", "cream"], beige: ["بيج", "beige", "beige"],
+  sand: ["رملي", "sable", "sand"], camel: ["جملي", "camel", "camel"], stone: ["حجري", "pierre", "stone"], grey: ["رمادي", "gris", "grey"], gray: ["رمادي", "gris", "grey"],
+  charcoal: ["فحمي", "anthracite", "charcoal"], navy: ["كحلي", "bleu marine", "navy"], blue: ["أزرق", "bleu", "blue"], denim: ["جينز", "denim", "denim"],
+  red: ["أحمر", "rouge", "red"], burgundy: ["عنابي", "bordeaux", "burgundy"], green: ["أخضر", "vert", "green"], olive: ["زيتي", "olive", "olive"], khaki: ["كاكي", "kaki", "khaki"],
+  brown: ["بني", "marron", "brown"], pink: ["وردي", "rose", "pink"], yellow: ["أصفر", "jaune", "yellow"], orange: ["برتقالي", "orange", "orange"],
+  purple: ["بنفسجي", "violet", "purple"], gold: ["ذهبي", "doré", "gold"], silver: ["فضي", "argenté", "silver"],
+};
+export function colorWord(name: string, locale: "ar" | "fr" | "en"): string {
+  const w = WORDS[name.trim().toLowerCase()];
+  return w ? w[locale === "ar" ? 0 : locale === "fr" ? 1 : 2] : name;
+}
