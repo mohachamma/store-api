@@ -12,9 +12,12 @@ let pg: Awaited<ReturnType<typeof createTestDb>>["pg"];
 let adminToken: string;
 
 const team = new Map<string, AdminUser>([[ME, { id: ME, email: "owner@store.test", createdAt: null, lastSignInAt: null }]]);
+const passwords = new Map<string, string>();
 const fakeAdmins: AdminDirectory = {
   async list() { return [...team.values()]; },
   async invite(email) { const u = { id: `u-${team.size + 1}`, email, createdAt: "2026-11-28T10:00:00.000Z", lastSignInAt: null }; team.set(u.id, u); return u; },
+  async create(email, password) { const u = { id: `u-${team.size + 1}`, email, createdAt: null, lastSignInAt: null }; team.set(u.id, u); passwords.set(u.id, password); return u; },
+  async setPassword(id, password) { passwords.set(id, password); },
   async demote(id) { team.delete(id); },
 };
 

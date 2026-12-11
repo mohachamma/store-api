@@ -1,5 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
+import { canSeeCosts } from "../lib/permissions.js";
 import { full, I18nSchema, LocaleQuery, OptionalI18nSchema, pick, toJson, type Locale } from "../lib/i18n.js";
 import { imageUrl, toStoredPath } from "../lib/media.js";
 import { moveRow } from "../lib/reorder.js";
@@ -331,7 +332,7 @@ const ProductRow = z
   })
   .openapi("AdminProductRow");
 
-async function loadProduct(q: import("../lib/db.js").Query, id: string) {
+async function loadProduct(q: import("../lib/db.js").Query, id: string, costs = true) {
   const p = (await q.query<{ id: string; slug: string; name: unknown; description: unknown; category_id: string; brand_id: string | null; is_published: boolean; is_new: boolean; audience: Audience; size_guide_id: string | null }>(
     `select id, slug, name, description, category_id, brand_id, is_published, is_new, audience, size_guide_id from public.products where id = $1`, [id]))[0];
   if (!p) throw new ApiError(404, "not_found", "Product not found");
@@ -344,11 +345,12 @@ async function loadProduct(q: import("../lib/db.js").Query, id: string) {
   return {
     id: p.id, slug: p.slug, name: full(p.name), description: full(p.description), categoryId: p.category_id, brandId: p.brand_id, isPublished: p.is_published, isNew: p.is_new, audience: p.audience, sizeGuideId: p.size_guide_id,
     images: images.map((i) => ({ url: imageUrl(i.path) ?? "", color: i.color })),
-    variants: variants.map((v) => ({ id: v.id, size: v.size, color: v.color, colorHex: v.color_hex, sku: v.sku, stock: Number(v.stock), price: Number(v.price), compareAtPrice: v.compare_at_price ? Number(v.compare_at_price) : null, costPrice: v.cost_price === null ? null : Number(v.cost_price) })),
+    variants: variants.map((v) => ({ id: v.id, size: v.size, color: v.color, colorHex: v.color_hex, sku: v.sku, stock: Number(v.stock), price: Number(v.price), compareAtPrice: v.compare_at_price ? Number(v.compare_at_price) : null, costPrice: !costs || v.cost_price === null ? null : Number(v.cost_price) })),
   };
 }
 
-async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: z.infer<typeof ProductInput>) {
+/** Without the finance permission cost prices are neither shown nor changed (new variants start without one). */
+async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: z.infer<typeof ProductInput>, costs = true) {
   const pid = await db.tx(async (q) => {
     if (!(await q.query(`select 1 from public.categories where id = $1`, [b.categoryId])).length) throw new ApiError(422, "unknown_category", "The category does not exist");
     if (b.brandId && !(await q.query(`select 1 from public.brands where id = $1`, [b.brandId])).length) throw new ApiError(422, "unknown_brand", "The brand does not exist");
@@ -382,14 +384,14 @@ async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: 
     for (const v of b.variants) {
       const sku = v.sku?.trim() ? v.sku.trim().toUpperCase() : null;
       if (v.id) {
-        await q.query(`update public.product_variants set size = $2, color = $3, sku = $4, stock = $5, price = $6, compare_at_price = $7, color_hex = $8, cost_price = $9 where id = $1`, [v.id, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, v.costPrice]);
+        await q.query(`update public.product_variants set size = $2, color = $3, sku = $4, stock = $5, price = $6, compare_at_price = $7, color_hex = $8, cost_price = case when $10::boolean then $9::integer else cost_price end where id = $1`, [v.id, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, v.costPrice, costs]);
       } else {
-        await q.query(`insert into public.product_variants (product_id, size, color, sku, stock, price, compare_at_price, color_hex, cost_price) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [productId, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, v.costPrice]);
+        await q.query(`insert into public.product_variants (product_id, size, color, sku, stock, price, compare_at_price, color_hex, cost_price) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [productId, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, costs ? v.costPrice : null]);
       }
     }
     return productId;
   });
-  return loadProduct(db, pid);
+  return loadProduct(db, pid, costs);
 }
 
 adminCatalogRoutes.openapi(
@@ -432,15 +434,15 @@ adminCatalogRoutes.openapi(
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "get", path: "/admin/products/{id}", tags: ["Admin"], security, summary: "One product with all its translations, images and variants", request: { params: Id }, responses: { 200: json(ProductDetail, "OK"), ...errors } }),
-  async (c) => c.json(await loadProduct(c.get("db"), c.req.valid("param").id), 200),
+  async (c) => c.json(await loadProduct(c.get("db"), c.req.valid("param").id, canSeeCosts(c)), 200),
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "post", path: "/admin/products", tags: ["Admin"], security, summary: "Create a product with its images and variants", request: { body: body(ProductInput) }, responses: { 200: json(ProductDetail, "Created"), ...errors } }),
-  async (c) => c.json(await saveProduct(c.get("db"), null, c.req.valid("json")), 200),
+  async (c) => c.json(await saveProduct(c.get("db"), null, c.req.valid("json"), canSeeCosts(c)), 200),
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "put", path: "/admin/products/{id}", tags: ["Admin"], security, summary: "Edit a product: images and variants are synchronised with the given lists (its URL slug never changes)", request: { params: Id, body: body(ProductInput) }, responses: { 200: json(ProductDetail, "Updated"), ...errors } }),
-  async (c) => c.json(await saveProduct(c.get("db"), c.req.valid("param").id, c.req.valid("json")), 200),
+  async (c) => c.json(await saveProduct(c.get("db"), c.req.valid("param").id, c.req.valid("json"), canSeeCosts(c)), 200),
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "delete", path: "/admin/products/{id}", tags: ["Admin"], security, summary: "Delete a product (past orders keep their item snapshots)", request: { params: Id }, responses: { 200: json(Ok, "Deleted"), ...errors } }),
@@ -506,6 +508,7 @@ adminCatalogRoutes.openapi(
     }
     const w = where.length ? `where ${where.join(" and ")}` : "";
     const base = `from public.product_variants v join public.products p on p.id = v.product_id ${w}`;
+    const costs = canSeeCosts(c);
     const db = c.get("db");
     const [rows, count] = await Promise.all([
       db.query<{ id: string; pid: string; name: unknown; path: string | null; size: string; color: string; stock: number; price: number; compare: number | null; cost: number | null }>(
@@ -515,7 +518,7 @@ adminCatalogRoutes.openapi(
       db.query<{ n: number }>(`select count(*)::int as n ${base}`, params.slice(0, params.length - 2)),
     ]);
     return c.json({
-      items: rows.map((r) => ({ variantId: r.id, productId: r.pid, productName: pick(r.name, f.locale as Locale), image: imageUrl(r.path), size: r.size, color: r.color, stock: Number(r.stock), price: Number(r.price), compareAtPrice: r.compare ? Number(r.compare) : null, costPrice: r.cost === null ? null : Number(r.cost) })),
+      items: rows.map((r) => ({ variantId: r.id, productId: r.pid, productName: pick(r.name, f.locale as Locale), image: imageUrl(r.path), size: r.size, color: r.color, stock: Number(r.stock), price: Number(r.price), compareAtPrice: r.compare ? Number(r.compare) : null, costPrice: !costs || r.cost === null ? null : Number(r.cost) })),
       total: Number(count[0]?.n ?? 0),
     }, 200);
   },
@@ -530,6 +533,7 @@ adminCatalogRoutes.openapi(
   }),
   async (c) => {
     const { updates } = c.req.valid("json");
+    const costs = canSeeCosts(c);
     const n = await c.get("db").tx(async (q) => {
       let count = 0;
       for (const u of updates) {
@@ -539,7 +543,7 @@ adminCatalogRoutes.openapi(
         if (u.price !== undefined) sets.push(`price = ${add(u.price)}`);
         if (u.compareAtPrice !== undefined) sets.push(`compare_at_price = ${add(u.compareAtPrice)}`);
         if (u.stock !== undefined) sets.push(`stock = ${add(u.stock)}`);
-        if (u.costPrice !== undefined) sets.push(`cost_price = ${add(u.costPrice)}`);
+        if (u.costPrice !== undefined && costs) sets.push(`cost_price = ${add(u.costPrice)}`);
         if (!sets.length) continue;
         const r = await q.query(`update public.product_variants set ${sets.join(", ")} where id = $1 returning id`, params);
         if (!r.length) throw new ApiError(404, "not_found", "A variant does not exist");

@@ -8,6 +8,7 @@
  * Demo logins: admin@store.test / admin1234 (admin) and customer@store.test / customer1234.
  * Data resets whenever the process restarts. Never use this in production.
  */
+import { ApiError } from "../src/lib/errors.js";
 import { createServer } from "node:http";
 import { serve } from "@hono/node-server";
 import { SignJWT } from "jose";
@@ -132,6 +133,13 @@ const fakeAdmins = {
     users[key]!.role = "admin";
     return toAdmin(key, users[key]!);
   },
+  async create(email: string, password: string) {
+    const key = email.toLowerCase();
+    if (users[key]) throw new ApiError(409, "email_taken", "This email already has an account");
+    users[key] = { id: crypto.randomUUID(), password, role: "admin" };
+    return toAdmin(key, users[key]!);
+  },
+  async setPassword(id: string, password: string) { for (const u of Object.values(users)) if (u.id === id) u.password = password; },
   async demote(id: string) { for (const u of Object.values(users)) if (u.id === id) u.role = "customer"; },
 };
 const app = createApp({ admins: fakeAdmins, db, delivery: { manual: manualProvider, yalidine: fakeYalidine }, payment: fakePay, storage: { upload: async (key, bytes, type) => void images.set(key, { bytes, type }) } });

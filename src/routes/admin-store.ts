@@ -1,5 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
+import { canSeeCosts } from "../lib/permissions.js";
 import { full, OptionalI18nSchema, toJson } from "../lib/i18n.js";
 import { imageUrl, toStoredPath } from "../lib/media.js";
 import { moveRow } from "../lib/reorder.js";
@@ -20,7 +21,8 @@ export const adminStoreRoutes = new OpenAPIHono<AppEnv>();
 // ---------------------------------------------------------------------------
 // Shipping: fee per wilaya + free-delivery threshold
 // ---------------------------------------------------------------------------
-const AdminWilaya = z.object({ code: z.number().int(), nameAr: z.string(), nameFr: z.string(), homeFee: z.number().int(), deskFee: z.number().int(), homeCost: z.number().int(), deskCost: z.number().int(), active: z.boolean() }).openapi("AdminWilaya");
+const AdminWilaya = z.object({ code: z.number().int(), nameAr: z.string(), nameFr: z.string(), homeFee: z.number().int(), deskFee: z.number().int(), /** Delivery cost (what the company charges the store): null without the finance permission. */
+  homeCost: z.number().int().nullable(), deskCost: z.number().int().nullable(), active: z.boolean() }).openapi("AdminWilaya");
 const AdminShipping = z.object({ freeShippingOver: z.number().int().nullable(), wilayas: z.array(AdminWilaya) }).openapi("AdminShipping");
 
 adminStoreRoutes.openapi(
@@ -32,7 +34,8 @@ adminStoreRoutes.openapi(
       db.query<{ value: { free_shipping_over?: number | null } }>(`select value from public.site_settings where key = 'shipping_rules'`),
     ]);
     const v = rules[0]?.value?.free_shipping_over;
-    return c.json({ freeShippingOver: typeof v === "number" && v > 0 ? v : null, wilayas: rows.map((w) => ({ code: Number(w.code), nameAr: w.name_ar, nameFr: w.name_fr, homeFee: Number(w.home_fee), deskFee: Number(w.desk_fee), homeCost: Number(w.home_cost), deskCost: Number(w.desk_cost), active: w.active })) }, 200);
+    const costs = canSeeCosts(c);
+    return c.json({ freeShippingOver: typeof v === "number" && v > 0 ? v : null, wilayas: rows.map((w) => ({ code: Number(w.code), nameAr: w.name_ar, nameFr: w.name_fr, homeFee: Number(w.home_fee), deskFee: Number(w.desk_fee), homeCost: costs ? Number(w.home_cost) : null, deskCost: costs ? Number(w.desk_cost) : null, active: w.active })) }, 200);
   },
 );
 
@@ -44,6 +47,7 @@ adminStoreRoutes.openapi(
   }),
   async (c) => {
     const { updates } = c.req.valid("json");
+    const costs = canSeeCosts(c);
     const n = await c.get("db").tx(async (q) => {
       let count = 0;
       for (const u of updates) {
@@ -52,8 +56,8 @@ adminStoreRoutes.openapi(
         const add = (v: unknown) => (params.push(v), `$${params.length}`);
         if (u.homeFee !== undefined) sets.push(`home_fee = ${add(u.homeFee)}`);
         if (u.deskFee !== undefined) sets.push(`desk_fee = ${add(u.deskFee)}`);
-        if (u.homeCost !== undefined) sets.push(`home_cost = ${add(u.homeCost)}`);
-        if (u.deskCost !== undefined) sets.push(`desk_cost = ${add(u.deskCost)}`);
+        if (u.homeCost !== undefined && costs) sets.push(`home_cost = ${add(u.homeCost)}`);
+        if (u.deskCost !== undefined && costs) sets.push(`desk_cost = ${add(u.deskCost)}`);
         if (u.active !== undefined) sets.push(`active = ${add(u.active)}`);
         if (!sets.length) continue;
         if (!(await q.query(`update public.wilayas set ${sets.join(", ")} where code = $1 returning code`, params)).length) throw new ApiError(404, "not_found", `Wilaya ${u.code} does not exist`);
