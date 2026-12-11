@@ -22,6 +22,7 @@ import { adminOrderRoutes } from "./routes/admin-orders.js";
 import { adminAdsRoutes } from "./routes/admin-ads.js";
 import { adminCustomerRoutes } from "./routes/admin-customers.js";
 import { adminTeamRoutes } from "./routes/admin-team.js";
+import { requirePermission } from "./lib/permissions.js";
 import { adminProfitRoutes } from "./routes/admin-profit.js";
 import { adminStoreSalesRoutes } from "./routes/admin-store-sales.js";
 import { adminStoreRoutes } from "./routes/admin-store.js";
@@ -45,7 +46,7 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.36.0",
+    version: "0.37.0",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
@@ -107,6 +108,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", meRoutes);
   // Everything under /admin needs a valid token with role "admin".
   app.use("/admin/*", requireAdmin);
+  app.use("/admin/*", requirePermission);
   app.use("/admin/*", refreshStorefront);
   app.route("/", adminRoutes);
   app.route("/", adminOrderRoutes);
