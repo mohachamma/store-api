@@ -19,6 +19,9 @@ const AccessInput = z.object({
   permissions: z.array(PermissionSchema).max(PERMISSIONS.length).optional(),
 });
 
+/** 8–72 characters (bcrypt reads at most 72 bytes). */
+const Password = z.string().min(8).max(72);
+
 /** Members who can still manage the team after a change (there must always be one). */
 const managers = (list: { id: string }[], access: Map<string, Access>) => list.filter((u) => access.get(u.id)?.permissions.includes("team"));
 
@@ -40,17 +43,27 @@ adminTeamRoutes.openapi(
     path: "/admin/admins",
     tags: ["Admin"],
     security,
-    summary: "Give someone access to the dashboard: a new account gets an invitation email, an existing account is promoted. Their open sessions change within the hour.",
-    request: { body: body(z.object({ email: z.string().trim().toLowerCase().email().max(200), role: RoleSchema.default("orders"), permissions: z.array(PermissionSchema).max(PERMISSIONS.length).optional() })) },
-    responses: { 201: json(TeamMember, "Invited"), ...errors },
+    summary:
+      "Give someone access to the dashboard. With `password`: a new account is created with that password (no email; 409 `email_taken` if the email already has an account). Without: a new account gets an invitation email, an existing account is promoted. Their open sessions change within the hour.",
+    request: {
+      body: body(
+        z.object({
+          email: z.string().trim().toLowerCase().email().max(200),
+          password: Password.optional(),
+          role: RoleSchema.default("orders"),
+          permissions: z.array(PermissionSchema).max(PERMISSIONS.length).optional(),
+        }),
+      ),
+    },
+    responses: { 201: json(TeamMember, "Created or invited"), ...errors },
   }),
   async (c) => {
-    const { email, role, permissions } = c.req.valid("json");
+    const { email, password, role, permissions } = c.req.valid("json");
     const admins = c.get("admins");
     const already = (await admins.list()).find((u) => u.email.toLowerCase() === email);
     if (already) throw new ApiError(409, "already_member", "This person is already in the team");
     const access = normalizeAccess(role, permissions);
-    const u = await admins.invite(email);
+    const u = password ? await admins.create(email, password) : await admins.invite(email);
     await c.get("db").query(
       `insert into public.admin_permissions (user_id, role, permissions) values ($1, $2, $3) on conflict (user_id) do update set role = excluded.role, permissions = excluded.permissions`,
       [u.id, access.role, access.permissions],
@@ -111,6 +124,30 @@ adminTeamRoutes.openapi(
       [id, next.role, next.permissions],
     );
     return c.json({ ...member, isYou: false, ...next }, 200);
+  },
+);
+
+adminTeamRoutes.openapi(
+  createRoute({
+    method: "put",
+    path: "/admin/admins/{id}/password",
+    tags: ["Admin"],
+    security,
+    summary: "Set a team member's new password (when they forgot it). Not your own; only an owner may change an owner's password.",
+    request: { params: z.object({ id: z.string().min(1).max(60) }), body: body(z.object({ password: Password })) },
+    responses: { 200: json(z.object({ ok: z.literal(true) }), "Changed"), ...errors },
+  }),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    const { password } = c.req.valid("json");
+    if (id === c.get("adminId")) throw new ApiError(409, "own_password", "Change your own password from the sign-in page");
+    const admins = c.get("admins");
+    if (!(await admins.list()).some((u) => u.id === id)) throw new ApiError(404, "not_found", "This person is not in the team");
+    const db = c.get("db");
+    const [target, me] = await Promise.all([accessOf(db, id), accessOf(db, c.get("adminId") ?? "")]);
+    if (target.role === "owner" && me.role !== "owner") throw new ApiError(403, "no_permission", "Only an owner can change an owner's password");
+    await admins.setPassword(id, password);
+    return c.json({ ok: true as const }, 200);
   },
 );
 

@@ -12,9 +12,12 @@ let app: ReturnType<typeof createApp>;
 let pg: Awaited<ReturnType<typeof createTestDb>>["pg"];
 
 const team = new Map<string, AdminUser>([[OWNER, { id: OWNER, email: "owner@store.test", createdAt: null, lastSignInAt: null }]]);
+const passwords = new Map<string, string>();
 const fakeAdmins: AdminDirectory = {
   async list() { return [...team.values()]; },
   async invite(email) { const u = { id: `staff-${team.size + 1}`, email, createdAt: null, lastSignInAt: null }; team.set(u.id, u); return u; },
+  async create(email, password) { const u = { id: `staff-${team.size + 1}`, email, createdAt: null, lastSignInAt: null }; team.set(u.id, u); passwords.set(u.id, password); return u; },
+  async setPassword(id, password) { passwords.set(id, password); },
   async demote(id) { team.delete(id); },
 };
 const sign = (sub: string) => new SignJWT({ app_metadata: { role: "admin" } }).setProtectedHeader({ alg: "HS256" }).setSubject(sub).setExpirationTime("1h").sign(new TextEncoder().encode(SECRET));
@@ -109,5 +112,27 @@ describe("team permissions", () => {
     expect((await api(second, "PUT", `/admin/admins/${OWNER}/access`, { role: "owner" })).status).toBe(200);
     expect((await api(owner, "DELETE", `/admin/admins/${inv.body.id}`)).status).toBe(200);
     expect((await pg.query(`select 1 from admin_permissions where user_id = $1`, [inv.body.id])).rows).toHaveLength(0);
+  });
+
+  it("the owner creates a member with a password and can reset it; staff cannot reset an owner's", async () => {
+    const made = await api(owner, "POST", "/admin/admins", { email: "cashier@store.test", password: "short", role: "orders" });
+    expect(made.status).toBe(422);
+    const ok = await api(owner, "POST", "/admin/admins", { email: "cashier@store.test", password: "cashier-2026", role: "orders" });
+    expect(ok.status).toBe(201);
+    expect(ok.body).toMatchObject({ email: "cashier@store.test", role: "orders" });
+    expect(passwords.get(ok.body.id)).toBe("cashier-2026");
+
+    expect((await api(owner, "PUT", `/admin/admins/${ok.body.id}/password`, { password: "new-pass-123" })).status).toBe(200);
+    expect(passwords.get(ok.body.id)).toBe("new-pass-123");
+    expect((await api(owner, "PUT", `/admin/admins/${OWNER}/password`, { password: "new-pass-123" })).status).toBe(409);
+    expect((await api(owner, "PUT", `/admin/admins/nobody/password`, { password: "new-pass-123" })).status).toBe(404);
+
+    // A team manager who is not an owner may reset staff passwords, never an owner's.
+    const mgr = await api(owner, "POST", "/admin/admins", { email: "mgr@store.test", password: "manager-2026", role: "custom", permissions: ["team"] });
+    const mgrToken = await sign(mgr.body.id);
+    expect((await api(mgrToken, "PUT", `/admin/admins/${ok.body.id}/password`, { password: "by-manager-1" })).status).toBe(200);
+    expect((await api(mgrToken, "PUT", `/admin/admins/${OWNER}/password`, { password: "by-manager-1" })).status).toBe(403);
+    // Staff without the team permission cannot reset anyone.
+    expect((await api(await sign(ok.body.id), "PUT", `/admin/admins/${mgr.body.id}/password`, { password: "by-staff-123" })).status).toBe(403);
   });
 });
