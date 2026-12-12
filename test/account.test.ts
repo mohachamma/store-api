@@ -30,6 +30,7 @@ beforeAll(async () => {
   process.env.R2_PUBLIC_URL = "https://img.example.com";
   process.env.SUPABASE_URL = "https://auth.example.com";
   process.env.SUPABASE_ANON_KEY = "anon";
+  process.env.WEB_ORIGIN = "https://shop.example.com";
   resetEnvCache();
   const t = await createTestDb();
   pg = t.pg;
@@ -96,17 +97,29 @@ describe("registration", () => {
   const reg = (b: Record<string, unknown>) => api("POST", "/auth/register", { email: "new@x.test", password: "longpassword1", ...b });
   it("creates a customer account and returns a session when no email confirmation is needed", async () => {
     const calls: { url: string; body: Record<string, unknown> }[] = [];
-    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-      calls.push({ url, body: JSON.parse(init.body as string) });
+    vi.stubGlobal("fetch", async (url: string | URL, init: RequestInit) => {
+      calls.push({ url: String(url), body: JSON.parse(init.body as string) });
       return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600, user: { id: ALICE, email: "new@x.test" } }));
     });
     const r = await reg({ name: "Nadia Haddad" });
     expect(r.body).toEqual({ confirmationRequired: false, session: { accessToken: "tok", expiresIn: 3600, user: { id: ALICE, email: "new@x.test", role: "customer" } } });
-    expect(calls[0]!.url).toBe("https://auth.example.com/auth/v1/signup");
+    // the confirmation link opens the storefront page that signs the customer in, in their language
+    expect(calls[0]!.url).toBe("https://auth.example.com/auth/v1/signup?redirect_to=https%3A%2F%2Fshop.example.com%2Far%2Faccount%2Fconfirmed");
     // the name goes to user_metadata only; no role can be requested by the client
     expect(calls[0]!.body).toEqual({ email: "new@x.test", password: "longpassword1", data: { full_name: "Nadia Haddad" } });
     expect((await reg({ role: "admin" })).status).toBe(200);
     expect(calls[1]!.body).not.toHaveProperty("role");
+    await reg({ locale: "fr" });
+    expect(calls[2]!.url).toContain("%2Ffr%2Faccount%2Fconfirmed");
+  });
+
+  it("turns the session of a confirmation link into a sign-in", async () => {
+    const r = await api("POST", "/auth/session", { accessToken: alice });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ accessToken: alice, user: { id: ALICE, email: "a1@x.test", role: "customer" } });
+    expect(r.body.expiresIn).toBeGreaterThan(3000);
+    const bad = await api("POST", "/auth/session", { accessToken: "x".repeat(40) });
+    expect(bad).toMatchObject({ status: 401, body: { error: { code: "invalid_link" } } });
   });
 
   it("asks for email confirmation when Supabase sends no session", async () => {
