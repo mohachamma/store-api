@@ -1,6 +1,8 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { getEnv } from "../env.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
+import { trustedClientIp } from "../lib/fingerprint.js";
+import { hit, LIMITS } from "../lib/rate-limit.js";
 import type { AppEnv } from "../lib/types.js";
 
 const LoginBody = z.object({ email: z.string().email().max(200), password: z.string().min(1).max(200) }).openapi("LoginBody");
@@ -29,10 +31,12 @@ authRoutes.openapi(
     responses: {
       200: { description: "Signed in", content: { "application/json": { schema: LoginResult } } },
       401: { description: "Wrong email or password", content: { "application/json": { schema: ErrorSchema } } },
+      429: { description: "Too many attempts", content: { "application/json": { schema: ErrorSchema } } },
     },
   }),
   async (c) => {
     const { email, password } = c.req.valid("json");
+    await hit(c.get("db"), LIMITS.login(email, trustedClientIp(c.req.raw.headers)));
     const { SUPABASE_URL, SUPABASE_ANON_KEY } = getEnv();
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
 
@@ -76,10 +80,12 @@ authRoutes.openapi(
       200: { description: "Account created", content: { "application/json": { schema: RegisterResult } } },
       409: { description: "Email already registered", content: { "application/json": { schema: ErrorSchema } } },
       422: { description: "Invalid input", content: { "application/json": { schema: ErrorSchema } } },
+      429: { description: "Too many sign-ups from this connection", content: { "application/json": { schema: ErrorSchema } } },
     },
   }),
   async (c) => {
     const { email, password, name } = c.req.valid("json");
+    await hit(c.get("db"), LIMITS.register(trustedClientIp(c.req.raw.headers)));
     const { SUPABASE_URL, SUPABASE_ANON_KEY } = getEnv();
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
     const base = SUPABASE_URL.replace(/\/$/, "");
@@ -101,5 +107,95 @@ authRoutes.openapi(
       { confirmationRequired: false, session: { accessToken: body.access_token, expiresIn: body.expires_in ?? 3600, user: { id: body.user.id, email: body.user.email, role: "customer" as const } } },
       200,
     );
+  },
+);
+
+const Ok = z.object({ ok: z.literal(true) }).openapi("AuthOk");
+
+/**
+ * "Forgot my password": Supabase emails a link that opens our own page (storefront or dashboard) with a one-time
+ * recovery session in the address. Same answer whether or not the email has an account, so nobody can test emails here.
+ * The page addresses must be in Supabase → Authentication → URL Configuration → Redirect URLs.
+ */
+authRoutes.openapi(
+  createRoute({
+    method: "post",
+    path: "/auth/forgot-password",
+    tags: ["Auth"],
+    summary: "Email a password-reset link (always the same answer)",
+    request: {
+      body: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: z
+              .object({
+                email: z.string().trim().toLowerCase().email().max(200),
+                locale: z.enum(["ar", "fr", "en"]).default("ar"),
+                /** Which app the link opens: the storefront's account page or the dashboard's. */
+                app: z.enum(["store", "admin"]).default("store"),
+              })
+              .openapi("ForgotPasswordBody"),
+          },
+        },
+      },
+    },
+    responses: {
+      200: { description: "Sent if the account exists", content: { "application/json": { schema: Ok } } },
+      429: { description: "Too many requests", content: { "application/json": { schema: ErrorSchema } } },
+    },
+  }),
+  async (c) => {
+    const { email, locale, app } = c.req.valid("json");
+    const env = getEnv();
+    if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
+    await hit(c.get("db"), LIMITS.forgot(email, trustedClientIp(c.req.raw.headers)));
+    const origin = (app === "admin" ? env.ADMIN_ORIGIN : env.WEB_ORIGIN)[0];
+    if (!origin) throw new ApiError(503, "service_unavailable", "The app address is not configured");
+    const redirect = app === "admin" ? `${origin}/reset-password` : `${origin}/${locale}/account/reset`;
+    const url = new URL(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/recover`);
+    url.searchParams.set("redirect_to", redirect);
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", apikey: env.SUPABASE_ANON_KEY }, body: JSON.stringify({ email }) });
+    // Supabase's own email limit (429) is the only failure we report: unknown emails answer like known ones.
+    if (res.status === 429) throw new ApiError(429, "rate_limited", "Too many emails were sent. Please try again later.");
+    if (res.status >= 500) throw new ApiError(502, "auth_unavailable", "Authentication service error");
+    return c.json({ ok: true as const }, 200);
+  },
+);
+
+authRoutes.openapi(
+  createRoute({
+    method: "post",
+    path: "/auth/reset-password",
+    tags: ["Auth"],
+    summary: "Choose a new password with the recovery session from the emailed link; then sign in with it",
+    request: {
+      body: {
+        required: true,
+        content: { "application/json": { schema: z.object({ accessToken: z.string().min(20).max(4000), password: z.string().min(8).max(72) }).openapi("ResetPasswordBody") } },
+      },
+    },
+    responses: {
+      200: { description: "Password changed", content: { "application/json": { schema: z.object({ ok: z.literal(true), email: z.string() }).openapi("ResetPasswordResult") } } },
+      401: { description: "The link expired or was already used", content: { "application/json": { schema: ErrorSchema } } },
+      422: { description: "Password refused", content: { "application/json": { schema: ErrorSchema } } },
+      429: { description: "Too many attempts", content: { "application/json": { schema: ErrorSchema } } },
+    },
+  }),
+  async (c) => {
+    const { accessToken, password } = c.req.valid("json");
+    const env = getEnv();
+    if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
+    await hit(c.get("db"), LIMITS.reset(trustedClientIp(c.req.raw.headers)));
+    const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/user`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ password }),
+    });
+    if (res.status === 401 || res.status === 403) throw new ApiError(401, "invalid_link", "This link expired or was already used. Ask for a new one.");
+    if (res.status === 400 || res.status === 422) throw new ApiError(422, "weak_password", "Choose another password");
+    if (!res.ok) throw new ApiError(502, "auth_unavailable", "Authentication service error");
+    const user = (await res.json()) as { email?: string };
+    return c.json({ ok: true as const, email: user.email ?? "" }, 200);
   },
 );
