@@ -19,6 +19,8 @@ export interface AdminDirectory {
   setPassword(id: string, password: string): Promise<void>;
   /** Back to a normal customer account (the account itself is never deleted). */
   demote(id: string): Promise<void>;
+  /** Deletes a customer's sign-in account for good (an account that is already gone counts as deleted). */
+  deleteAccount(id: string): Promise<void>;
 }
 
 const toUser = (u: { id: string; email?: string; created_at?: string; last_sign_in_at?: string }): AdminUser => ({
@@ -74,6 +76,10 @@ export function supabaseAdmins(): AdminDirectory {
     async demote(id) {
       const { error } = await auth().updateUserById(id, { app_metadata: { role: "customer" } });
       if (error) throw new ApiError(502, "auth_unavailable", "Could not remove the admin role");
+    },
+    async deleteAccount(id) {
+      const { error } = await auth().deleteUser(id);
+      if (error && error.status !== 404 && error.code !== "user_not_found") throw new ApiError(502, "auth_unavailable", "Could not delete the account");
     },
   };
 }

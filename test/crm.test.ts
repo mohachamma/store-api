@@ -13,12 +13,14 @@ let adminToken: string;
 
 const team = new Map<string, AdminUser>([[ME, { id: ME, email: "owner@store.test", createdAt: null, lastSignInAt: null }]]);
 const passwords = new Map<string, string>();
+const deleted: string[] = [];
 const fakeAdmins: AdminDirectory = {
   async list() { return [...team.values()]; },
   async invite(email) { const u = { id: `u-${team.size + 1}`, email, createdAt: "2026-11-28T10:00:00.000Z", lastSignInAt: null }; team.set(u.id, u); return u; },
   async create(email, password) { const u = { id: `u-${team.size + 1}`, email, createdAt: null, lastSignInAt: null }; team.set(u.id, u); passwords.set(u.id, password); return u; },
   async setPassword(id, password) { passwords.set(id, password); },
   async demote(id) { team.delete(id); },
+  async deleteAccount(id) { deleted.push(id); },
 };
 
 const sign = (sub: string, claims: Record<string, unknown>) => new SignJWT(claims).setProtectedHeader({ alg: "HS256" }).setSubject(sub).setExpirationTime("1h").sign(new TextEncoder().encode(SECRET));
@@ -120,5 +122,28 @@ describe("customers (CRM)", () => {
     expect((await admin("GET", "/admin/customers")).body.items[0].hasNote).toBe(true);
     expect((await admin("GET", "/admin/customers/22222222-2222-4222-8222-2222222222ff")).status).toBe(404);
     expect((await admin("PUT", "/admin/customers/22222222-2222-4222-8222-2222222222ff/note", { note: "x" })).status).toBe(404);
+  });
+  it("deletes a customer for good but keeps their orders as guest orders", async () => {
+    const OTHER = "33333333-3333-4333-8333-3333333333c3";
+    await pg.query(`insert into auth.users (id) values ($1)`, [OTHER]);
+    const otoken = await sign(OTHER, { app_metadata: { role: "customer" }, email: "other@mail.test" });
+    await api("GET", "/me", undefined, otoken);
+    const p = (await pg.query<{ id: string }>(`select id from products limit 1`)).rows[0]!.id;
+    expect((await api("PUT", `/me/favorites/${p}`, undefined, otoken)).status).toBeLessThan(300);
+    const o = await order(otoken);
+    // a team member's account cannot be deleted from here
+    const STAFF = "44444444-4444-4444-8444-4444444444d4";
+    team.set(STAFF, { id: STAFF, email: "staff@store.test", createdAt: null, lastSignInAt: null });
+    await pg.query(`insert into auth.users (id) values ($1)`, [STAFF]);
+    await pg.query(`insert into public.customers (id) values ($1)`, [STAFF]);
+    expect((await admin("DELETE", `/admin/customers/${STAFF}`)).body.error.code).toBe("team_member");
+    team.delete(STAFF);
+    const r = await admin("DELETE", `/admin/customers/${OTHER}`);
+    expect(r).toMatchObject({ status: 200, body: { ok: true, ordersKept: 1 } });
+    expect(deleted).toContain(OTHER);
+    expect((await pg.query(`select 1 from customers where id = $1`, [OTHER])).rows).toHaveLength(0);
+    expect((await pg.query(`select 1 from favorites where customer_id = $1`, [OTHER])).rows).toHaveLength(0);
+    expect((await pg.query<{ customer_id: string | null }>(`select customer_id from orders where id = $1`, [o])).rows[0]).toEqual({ customer_id: null });
+    expect((await admin("DELETE", `/admin/customers/${OTHER}`)).status).toBe(404);
   });
 });

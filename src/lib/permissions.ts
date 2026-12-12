@@ -54,6 +54,7 @@ const RULES: Rule[] = [
   // Sales
   ["DELETE", /^\/admin\/orders\/[^/]+$/, [["orders", "delete"]]],
   ["*", /^\/admin\/(orders|events|stats|store-sales|stock-alerts)(\/|$)/, any("orders")],
+  ["DELETE", /^\/admin\/customers\/[^/]+$/, [["customers", "delete"]]],
   ["*", /^\/admin\/(customers|buyers)(\/|$)/, any("customers")],
   // Catalog (lists are also read by the product pickers of other screens)
   ["DELETE", /^\/admin\/products\/[^/]+$/, [["catalog", "delete"]]],
