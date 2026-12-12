@@ -5,6 +5,7 @@ import { imageUrl } from "../lib/media.js";
 import { getActiveProviderId } from "../lib/delivery/index.js";
 import { buyerHistory, risksFor } from "../lib/buyers.js";
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
+import { DeliveryError } from "../lib/delivery/types.js";
 import { moveOrder } from "../lib/order-status.js";
 import { sendPurchase, type AdEvents } from "../lib/ad-events.js";
 
@@ -252,6 +253,8 @@ adminOrderRoutes.openapi(
       } catch (e) {
         // Log only the kind of failure, never the parcel (it holds the customer's data).
         console.error("Delivery company call failed:", (e as Error).name, (e as Error).message);
+        if (e instanceof DeliveryError && e.timedOut)
+          throw new ApiError(504, "delivery_timeout", `${provider.name} did not answer in time. Check its dashboard before trying again: the parcel may already be there.`);
         throw new ApiError(502, "delivery_failed", `${provider.name} did not accept the parcel. Check the customer's address or try again.`);
       }
       company = provider.id;

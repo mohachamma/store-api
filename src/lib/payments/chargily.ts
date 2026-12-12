@@ -1,6 +1,7 @@
 import { ChargilyClient, verifySignature } from "@chargily/chargily-pay";
 import { getEnv } from "../../env.js";
 import { ApiError } from "../errors.js";
+import { OUTSIDE_TIMEOUT_MS, withTimeout } from "../timeout.js";
 import type { PaymentProvider } from "./types.js";
 
 /** Chargily Pay v2 (CIB / Edahabia). Test keys first, live keys at launch (CHARGILY_MODE). */
@@ -17,7 +18,8 @@ export function chargily(): PaymentProvider {
       const web = env.WEB_ORIGIN[0];
       if (!web) throw new Error("WEB_ORIGIN is not set");
       const order = `${web}/${i.locale}/order/${i.orderNumber}?t=${i.token}`;
-      const c = await client().createCheckout({
+      // The payment page must open quickly; past the limit the order is cancelled and the customer may retry or pay on delivery.
+      const c = await withTimeout(client().createCheckout({
         amount: i.amount,
         currency: "dzd",
         success_url: order,
@@ -26,7 +28,7 @@ export function chargily(): PaymentProvider {
         description: `Order #${i.orderNumber}`,
         locale: i.locale,
         metadata: { orderNumber: i.orderNumber },
-      });
+      }), OUTSIDE_TIMEOUT_MS);
       return { ref: c.id, checkoutUrl: c.checkout_url };
     },
     parseWebhook(raw, signature) {

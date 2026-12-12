@@ -1,4 +1,5 @@
 import { getEnv } from "../../env.js";
+import { OUTSIDE_TIMEOUT_MS } from "../timeout.js";
 import { DeliveryError, type DeliveryProvider, type ParcelInput } from "./types.js";
 
 type FetchLike = typeof fetch;
@@ -8,7 +9,7 @@ type FetchLike = typeof fetch;
  * NOTE: written from Yalidine's public API documentation and covered by tests against a fake server;
  * check it once with real keys before launch (see docs/PROJECT_STATUS.md).
  */
-export function yalidine(opts: { fetch?: FetchLike; apiId?: string; apiToken?: string; fromWilaya?: string; baseUrl?: string } = {}): DeliveryProvider {
+export function yalidine(opts: { fetch?: FetchLike; apiId?: string; apiToken?: string; fromWilaya?: string; baseUrl?: string; timeoutMs?: number } = {}): DeliveryProvider {
   const http = opts.fetch ?? fetch;
   const cfg = () => {
     const env = getEnv();
@@ -18,12 +19,23 @@ export function yalidine(opts: { fetch?: FetchLike; apiId?: string; apiToken?: s
   async function call(path: string, init: { method?: string; body?: unknown } = {}): Promise<unknown> {
     const { id, token, base } = cfg();
     if (!id || !token) throw new DeliveryError("Yalidine keys are not set");
-    const res = await http(`${base}${path}`, {
-      method: init.method ?? "GET",
-      headers: { "X-API-ID": id, "X-API-TOKEN": token, "Content-Type": "application/json" },
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    });
-    const text = await res.text();
+    let res: Response;
+    let text: string;
+    try {
+      // A slow or stuck company must not keep the dashboard waiting: give up after a fixed time.
+      const signal = AbortSignal.timeout(opts.timeoutMs ?? OUTSIDE_TIMEOUT_MS);
+      res = await http(`${base}${path}`, {
+        method: init.method ?? "GET",
+        headers: { "X-API-ID": id, "X-API-TOKEN": token, "Content-Type": "application/json" },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+        signal,
+      });
+      text = await res.text();
+    } catch (e) {
+      const name = (e as Error).name;
+      if (name === "TimeoutError" || name === "AbortError") throw new DeliveryError("Yalidine did not answer in time", true, true);
+      throw new DeliveryError("Could not reach Yalidine", true);
+    }
     let data: unknown = null;
     try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
     // Never put the response body in the error: it can echo the customer's personal data.

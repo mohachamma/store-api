@@ -195,7 +195,7 @@ export interface CustomerInput {
 }
 
 /** Creates a pending cash-on-delivery order atomically: stock is reserved, the discount counted, an admin event emitted. */
-export async function createOrder(db: Db, input: OrderInput & { customer: CustomerInput; paymentMethod: "cod" | "chargily"; customerId?: string | null; locale?: "ar" | "fr" | "en"; attribution?: { source: string | null; medium: string | null; campaign: string | null; content: string | null }; ipKey?: string | null; adMatch?: z.infer<typeof AdMatchInput>; client?: { ip: string | null; ua: string | null } }) {
+export async function createOrder(db: Db, input: OrderInput & { customer: CustomerInput; paymentMethod: "cod" | "chargily"; customerId?: string | null; locale?: "ar" | "fr" | "en"; attribution?: { source: string | null; medium: string | null; campaign: string | null; content: string | null }; ipKey?: string | null; adMatch?: z.infer<typeof AdMatchInput>; client?: { ip: string | null; ua: string | null }; idempotencyKey?: string | null }) {
   const phone = normalizePhone(input.customer.phone);
   if (!phone) throw new ApiError(422, "invalid_phone", "Enter a valid Algerian phone number");
 
@@ -234,6 +234,8 @@ export async function createOrder(db: Db, input: OrderInput & { customer: Custom
          adMatchJson(buildAdMatch(input.adMatch, phone, phoneKey(phone), input.client ?? { ip: null, ua: null }))],
       )
     )[0]!;
+    // A second copy of the same checkout attempt fails here (unique key) and the whole transaction is undone.
+    if (input.idempotencyKey) await q.query(`update public.orders set idempotency_key = $2 where id = $1`, [order.id, input.idempotencyKey]);
     for (const l of quote.lines) {
       await q.query(
         `insert into public.order_items (order_id, variant_id, product_name, size, color, unit_price, quantity, unit_cost)
