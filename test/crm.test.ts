@@ -112,6 +112,15 @@ describe("customers (CRM)", () => {
     expect((await admin("GET", "/admin/customers?q=sara")).body.total).toBe(1);
     expect((await admin("GET", "/admin/customers?q=nobody")).body.total).toBe(0);
     expect((await admin("GET", "/admin/customers?q=mail.test")).body.total).toBe(1);
+    // a team member who also has a customer profile (e.g. the owner shopped on the storefront) is not listed
+    const OWNER2 = "55555555-5555-4555-8555-5555555555e5";
+    team.set(OWNER2, { id: OWNER2, email: "boss@store.test", createdAt: null, lastSignInAt: null });
+    await pg.query(`insert into auth.users (id) values ($1)`, [OWNER2]);
+    await pg.query(`insert into public.customers (id, email) values ($1, 'boss@store.test')`, [OWNER2]);
+    expect((await admin("GET", "/admin/customers")).body.total).toBe(1);
+    expect((await admin("GET", "/admin/customers?q=boss")).body.total).toBe(0);
+    team.delete(OWNER2);
+    await pg.query(`delete from public.customers where id = $1`, [OWNER2]);
   });
   it("shows one customer with orders, contact links and a private note", async () => {
     const d = (await admin("GET", `/admin/customers/${CUSTOMER}`)).body;
