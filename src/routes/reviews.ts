@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { trustedClientIp } from "../lib/fingerprint.js";
+import { hit, LIMITS } from "../lib/rate-limit.js";
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LOCALES, LocaleQuery, pick } from "../lib/i18n.js";
@@ -131,10 +133,12 @@ reviewRoutes.openapi(
       404: json(ErrorSchema, "Unknown order, wrong token or item not in this order"),
       409: json(ErrorSchema, "already_reviewed"),
       422: json(ErrorSchema, "Invalid rating, name, text or photo"),
+      429: json(ErrorSchema, "Too many reviews from this connection"),
     },
   }),
   async (c) => {
     const db = c.get("db");
+    await hit(db, LIMITS.review(trustedClientIp(c.req.raw.headers)));
     const { orderNumber } = c.req.valid("param");
     const { token } = c.req.valid("query");
     const settings = await reviewSettings(db);

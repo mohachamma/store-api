@@ -11,7 +11,7 @@
 import { ApiError } from "../src/lib/errors.js";
 import { createServer } from "node:http";
 import { serve } from "@hono/node-server";
-import { SignJWT } from "jose";
+import { jwtVerify, SignJWT } from "jose";
 import { createHmac } from "node:crypto";
 import { createApp } from "../src/app.js";
 import { manualProvider } from "../src/lib/delivery/index.js";
@@ -85,6 +85,43 @@ createServer((req, res) => {
       const token = await new SignJWT({ app_metadata: { role: "customer" }, user_metadata: data ?? {}, email: key })
         .setProtectedHeader({ alg: "HS256" }).setSubject(id).setIssuedAt().setExpirationTime("8h").sign(new TextEncoder().encode(SECRET));
       res.end(JSON.stringify({ access_token: token, expires_in: 8 * 3600, user: { id, email: key } }));
+    });
+    return;
+  }
+  // Fake password recovery: instead of an email, the reset link is printed in this terminal (local only).
+  if (req.method === "POST" && url.pathname === "/auth/v1/recover") {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", async () => {
+      const { email } = JSON.parse(raw || "{}") as { email?: string };
+      const u = email ? users[email.toLowerCase()] : undefined;
+      if (u) {
+        const token = await new SignJWT({ app_metadata: { role: u.role }, email: email!.toLowerCase(), amr: [{ method: "recovery", timestamp: Math.floor(Date.now() / 1000) }] })
+          .setProtectedHeader({ alg: "HS256" }).setSubject(u.id).setIssuedAt().setExpirationTime("1h").sign(new TextEncoder().encode(SECRET));
+        console.info(`[local email] reset link: ${url.searchParams.get("redirect_to")}#access_token=${token}&type=recovery`);
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end("{}");
+    });
+    return;
+  }
+  if (req.method === "PUT" && url.pathname === "/auth/v1/user") {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", async () => {
+      res.setHeader("Content-Type", "application/json");
+      try {
+        const { payload } = await jwtVerify((req.headers.authorization ?? "").replace(/^Bearer /, ""), new TextEncoder().encode(SECRET));
+        const entry = Object.entries(users).find(([, u]) => u.id === payload.sub);
+        const { password } = JSON.parse(raw || "{}") as { password?: string };
+        if (!entry) throw new Error("no user");
+        if (!password || password.length < 8) return void ((res.statusCode = 422), res.end(JSON.stringify({ error_code: "weak_password" })));
+        entry[1].password = password;
+        res.end(JSON.stringify({ id: entry[1].id, email: entry[0] }));
+      } catch {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ error_code: "bad_jwt" }));
+      }
     });
     return;
   }
