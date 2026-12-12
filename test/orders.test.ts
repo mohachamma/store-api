@@ -15,8 +15,8 @@ const communeOf = async (wilaya: number) => Number((await pg.query<{ id: number 
 let phoneSeq = 0;
 const nextPhone = () => `055${String(1000000 + ++phoneSeq).slice(-7)}`;
 
-async function api(method: string, path: string, json?: unknown, token?: string) {
-  const headers: Record<string, string> = {};
+async function api(method: string, path: string, json?: unknown, token?: string, extra: Record<string, string> = {}) {
+  const headers: Record<string, string> = { ...extra };
   if (json !== undefined) headers["content-type"] = "application/json";
   if (token) headers.authorization = `Bearer ${token}`;
   const res = await app.request(path, { method, headers, body: json === undefined ? undefined : JSON.stringify(json) });
@@ -136,6 +136,43 @@ describe("stock safety", () => {
     const results = await Promise.all([place([{ sku: "SLIM-DENIM-JEAN-S", qty: 1 }]), place([{ sku: "SLIM-DENIM-JEAN-S", qty: 1 }])]);
     expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
     expect(await stock("SLIM-DENIM-JEAN-S")).toBe(0);
+  });
+});
+
+describe("one order per checkout attempt (Idempotency-Key)", () => {
+  const body = async (phone: string) => ({
+    items: [{ variantId: (await variant("HEAVY-TEE-CREAM-L")).id, quantity: 1 }], wilayaCode: 16, deliveryType: "home",
+    customer: { name: "Test Customer", phone, communeId: await communeOf(16), address: "12 rue des Tests" },
+  });
+  const count = async () => Number((await pg.query<{ n: number }>(`select count(*)::int as n from orders`)).rows[0]!.n);
+
+  it("a repeated request returns the same order and reserves stock once", async () => {
+    await pg.exec(`update product_variants set stock = 50 where sku = 'HEAVY-TEE-CREAM-L'`);
+    const b = await body(nextPhone());
+    const key = { "idempotency-key": "attempt-0001-abcdef" };
+    const ordersBefore = await count();
+    const first = await api("POST", "/orders", b, undefined, key);
+    const again = await api("POST", "/orders", b, undefined, key);
+    expect(first.status).toBe(200);
+    expect(again).toEqual(first);
+    expect(await count()).toBe(ordersBefore + 1);
+    expect(await stock("HEAVY-TEE-CREAM-L")).toBe(49);
+    // a new attempt (new key) is a new order
+    expect((await api("POST", "/orders", b, undefined, { "idempotency-key": "attempt-0002-abcdef" })).body.orderNumber).not.toBe(first.body.orderNumber);
+  });
+
+  it("two copies arriving at the same moment still make one order", async () => {
+    const b = await body(nextPhone());
+    const key = { "idempotency-key": "attempt-0003-abcdef" };
+    const ordersBefore = await count();
+    const [x, y] = await Promise.all([api("POST", "/orders", b, undefined, key), api("POST", "/orders", b, undefined, key)]);
+    expect([x.status, y.status]).toEqual([200, 200]);
+    expect(x.body.orderNumber).toBe(y.body.orderNumber);
+    expect(await count()).toBe(ordersBefore + 1);
+  });
+
+  it("refuses malformed keys", async () => {
+    expect((await api("POST", "/orders", await body(nextPhone()), undefined, { "idempotency-key": "bad key!" })).status).toBe(422);
   });
 });
 

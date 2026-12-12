@@ -31,7 +31,8 @@ export interface DeliveryProvider {
 }
 
 export class DeliveryError extends Error {
-  constructor(message: string, readonly retryable = false) {
+  /** `timedOut`: the company did not answer in time — a parcel may still have been created on its side. */
+  constructor(message: string, readonly retryable = false, readonly timedOut = false) {
     super(message);
   }
 }

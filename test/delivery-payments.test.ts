@@ -194,6 +194,14 @@ describe("Yalidine adapter (against a fake server)", () => {
     expect((bodies[0] as Record<string, unknown>[])[0]).toMatchObject({ is_stopdesk: true, stopdesk_id: 77 });
   });
 
+  it("gives up when the company does not answer in time (and says so)", async () => {
+    const stuck = ((_url: string, init: RequestInit) =>
+      new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal!.reason)))) as unknown as typeof fetch;
+    const y = yalidine({ fetch: stuck, apiId: "a", apiToken: "b", fromWilaya: "Oran", timeoutMs: 50 });
+    await expect(y.createParcel(input)).rejects.toMatchObject({ message: "Yalidine did not answer in time", timedOut: true });
+    await expect(y.getTracking("yal-1")).rejects.toMatchObject({ timedOut: true });
+  });
+
   it("is not configured without keys", () => {
     expect(buildProviders().yalidine!.configured()).toBe(false);
   });
@@ -253,6 +261,21 @@ describe("card payment (Chargily)", () => {
     expect(Number((await variant("HEAVY-TEE-CREAM-M")).stock)).toBe(before);
     expect((await pg.query(`select status, customer_name from orders order by order_number desc limit 1`)).rows[0]).toMatchObject({ status: "cancelled", customer_name: null });
   });
+
+  it("a card order sent twice gives the same payment page; after a failed payment page the same attempt can be retried", async () => {
+    const b = {
+      items: [{ variantId: (await variant("HEAVY-TEE-CREAM-M")).id, quantity: 1 }], wilayaCode: 16, deliveryType: "home", paymentMethod: "chargily",
+      customer: { name: "Amine Benali", phone: `055${String(2000000 + ++seq).slice(-7)}`, communeId: await communeOf(16), address: "12 rue des Tests" },
+    };
+    const send = () => api("POST", "/orders", undefined, undefined, { body: JSON.stringify(b), headers: { "content-type": "application/json", "idempotency-key": "card-attempt-0001" } });
+    failCheckout = true;
+    expect((await send()).status).toBe(502);
+    failCheckout = false;
+    const ok = await send();
+    expect(ok.status).toBe(200);
+    expect(ok.body.checkoutUrl).toBe(`https://pay.example/${ok.body.orderNumber}`);
+    expect((await send()).body).toEqual(ok.body);
+  });
 });
 
 describe("daily cleanup", () => {
@@ -275,5 +298,13 @@ describe("daily cleanup", () => {
     expect(r.body.trackingUpdated).toBeGreaterThanOrEqual(1);
     expect((await pg.query(`select status from orders where order_number = $1`, [old.body.orderNumber])).rows[0]).toMatchObject({ status: "cancelled" });
     expect((await pg.query(`select status from orders where order_number = $1`, [o.body.orderNumber])).rows[0]).toMatchObject({ status: "pending" });
+  });
+});
+
+describe("withTimeout", () => {
+  it("rejects a call that never answers and passes a quick one through", async () => {
+    const { withTimeout, TimeoutError } = await import("../src/lib/timeout.js");
+    await expect(withTimeout(new Promise(() => {}), 20)).rejects.toBeInstanceOf(TimeoutError);
+    await expect(withTimeout(Promise.resolve(7), 1000)).resolves.toBe(7);
   });
 });

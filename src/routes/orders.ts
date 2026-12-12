@@ -156,28 +156,65 @@ orderRoutes.openapi(
     path: "/orders",
     tags: ["Orders"],
     summary: "Place an order (cash on delivery or card). Prices, shipping and stock are checked and applied by the server.",
-    request: { body: body(CreateOrderBody) },
-    responses: { 200: json(OrderCreated, "Order placed"), ...errs },
+    request: {
+      body: body(CreateOrderBody),
+      headers: z.object({
+        /** One random value per checkout attempt (e.g. a UUID). Sending the same order again with the same key (double tap, retry
+         *  on a weak connection) returns the order already placed instead of creating a second one (kept 24 h). */
+        "idempotency-key": z.string().regex(/^[A-Za-z0-9_-]{8,100}$/).optional(),
+      }),
+    },
+    responses: { 200: json(OrderCreated, "Order placed (or the same order again for a repeated Idempotency-Key)"), ...errs },
   }),
   async (c) => {
     const b = c.req.valid("json");
     const db = c.get("db");
+    const key = c.req.valid("header")["idempotency-key"] ?? null;
+    // Same checkout attempt sent again: answer with the order already placed (nothing is reserved or charged twice).
+    const replay = async () => {
+      if (!key) return null;
+      const o = (
+        await db.query<{ order_number: string; public_token: string; payment_method: "cod" | "chargily"; checkout_url: string | null; subtotal: number; shipping_fee: number; discount_total: number; total: number }>(
+          `select order_number, public_token, payment_method, checkout_url, subtotal, shipping_fee, discount_total, total
+             from public.orders where idempotency_key = $1 and created_at > now() - interval '1 day'`,
+          [key],
+        )
+      )[0];
+      return o
+        ? { orderNumber: Number(o.order_number), token: o.public_token, status: "pending" as const, paymentMethod: o.payment_method, checkoutUrl: o.checkout_url, subtotal: Number(o.subtotal), shippingFee: Number(o.shipping_fee), discountTotal: Number(o.discount_total), total: Number(o.total) }
+        : null;
+    };
+    const again = await replay();
+    if (again) return c.json(again, 200);
     const pay = c.get("payment");
     if (b.paymentMethod === "chargily" && !pay.configured()) throw new ApiError(422, "payment_unavailable", "Card payment is not available right now");
     const customerId = await optionalUserId(c.req.header("authorization"), db);
     const headers = { get: (n: string) => c.req.header(n) };
     const clientIp = trustedClientIp(headers);
-    const r = await createOrder(db, { customerId, items: b.items, wilayaCode: b.wilayaCode, deliveryType: b.deliveryType, discountCode: b.discountCode, customer: b.customer, paymentMethod: b.paymentMethod, locale: b.locale, attribution: cleanAttribution(b.attribution), ipKey: ipKey(clientIp), adMatch: b.adMatch, client: { ip: clientIp, ua: trustedClientUa(headers) } });
+    let r: Awaited<ReturnType<typeof createOrder>>;
+    try {
+      r = await createOrder(db, { customerId, items: b.items, wilayaCode: b.wilayaCode, deliveryType: b.deliveryType, discountCode: b.discountCode, customer: b.customer, paymentMethod: b.paymentMethod, locale: b.locale, attribution: cleanAttribution(b.attribution), ipKey: ipKey(clientIp), adMatch: b.adMatch, client: { ip: clientIp, ua: trustedClientUa(headers) }, idempotencyKey: key });
+    } catch (e) {
+      // Two copies of the same attempt arrived at the same moment: the second one answers with the first one's order.
+      const pg = e as { code?: string; message?: string; constraint?: string; constraint_name?: string };
+      if (pg.code === "23505" && /idempotency/.test(`${pg.constraint ?? ""}${pg.constraint_name ?? ""}${pg.message ?? ""}`)) {
+        const first = await replay();
+        if (first) return c.json(first, 200);
+      }
+      throw e;
+    }
     let checkoutUrl: string | null = null;
     if (b.paymentMethod === "chargily") {
       try {
         const co = await pay.createCheckout({ orderNumber: r.orderNumber, amount: r.quote.total, token: r.token, locale: b.locale });
-        await db.query(`update public.orders set payment_ref = $2 where order_number = $1`, [r.orderNumber, co.ref]);
+        await db.query(`update public.orders set payment_ref = $2, checkout_url = $3 where order_number = $1`, [r.orderNumber, co.ref, co.checkoutUrl]);
         checkoutUrl = co.checkoutUrl;
       } catch (e) {
         // The customer cannot pay: give the stock back and cancel the order so nothing stays reserved.
         console.error("Checkout creation failed:", (e as Error).name);
         await db.query(`select public.cancel_order((select id from public.orders where order_number = $1))`, [r.orderNumber]);
+        // Free the key so the customer can try again from the same checkout page.
+        await db.query(`update public.orders set idempotency_key = null where order_number = $1`, [r.orderNumber]);
         throw new ApiError(502, "payment_failed", "Could not start the card payment. Please try again or choose cash on delivery.");
       }
     }
