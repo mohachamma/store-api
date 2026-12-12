@@ -67,8 +67,11 @@ adminCustomerRoutes.openapi(
   async (c) => {
     const { q, sort, limit, offset } = c.req.valid("query");
     const db = c.get("db");
-    const params: unknown[] = [];
-    const where = q ? (params.push(like(q)), `where c.full_name ilike $1 or c.email ilike $1 or c.phone ilike $1`) : "";
+    // Dashboard team members (the owner included) are not customers: their accounts never show in this list.
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const team = (await c.get("admins").list().catch(() => [])).map((a) => a.id).filter((id) => UUID.test(id));
+    const params: unknown[] = [team];
+    const where = `where c.id <> all($1::uuid[])` + (q ? (params.push(like(q)), ` and (c.full_name ilike $2 or c.email ilike $2 or c.phone ilike $2)`) : "");
     const order = { spent: "spent desc, orders desc", recent: "last_order_at desc nulls last", orders: "orders desc, spent desc", new: "c.created_at desc" }[sort];
     const [rows, count, guests] = await Promise.all([
       db.query<StatRow & { id: string; full_name: string | null; email: string | null; phone: string | null; created_at: unknown; has_note: boolean }>(
