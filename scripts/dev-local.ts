@@ -178,6 +178,7 @@ const fakeAdmins = {
   },
   async setPassword(id: string, password: string) { for (const u of Object.values(users)) if (u.id === id) u.password = password; },
   async demote(id: string) { for (const u of Object.values(users)) if (u.id === id) u.role = "customer"; },
+  async deleteAccount(id: string) { for (const [k, u] of Object.entries(users)) if (u.id === id) delete users[k]; },
 };
 const app = createApp({ admins: fakeAdmins, db, delivery: { manual: manualProvider, yalidine: fakeYalidine }, payment: fakePay, storage: { upload: async (key, bytes, type) => void images.set(key, { bytes, type }) } });
 

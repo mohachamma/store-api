@@ -13,12 +13,14 @@ let pg: Awaited<ReturnType<typeof createTestDb>>["pg"];
 
 const team = new Map<string, AdminUser>([[OWNER, { id: OWNER, email: "owner@store.test", createdAt: null, lastSignInAt: null }]]);
 const passwords = new Map<string, string>();
+const deleted: string[] = [];
 const fakeAdmins: AdminDirectory = {
   async list() { return [...team.values()]; },
   async invite(email) { const u = { id: `staff-${team.size + 1}`, email, createdAt: null, lastSignInAt: null }; team.set(u.id, u); return u; },
   async create(email, password) { const u = { id: `staff-${team.size + 1}`, email, createdAt: null, lastSignInAt: null }; team.set(u.id, u); passwords.set(u.id, password); return u; },
   async setPassword(id, password) { passwords.set(id, password); },
   async demote(id) { team.delete(id); },
+  async deleteAccount(id) { deleted.push(id); },
 };
 const sign = (sub: string) => new SignJWT({ app_metadata: { role: "admin" } }).setProtectedHeader({ alg: "HS256" }).setSubject(sub).setExpirationTime("1h").sign(new TextEncoder().encode(SECRET));
 async function api(token: string, method: string, path: string, json?: unknown) {
@@ -71,7 +73,7 @@ describe("team permissions", () => {
     expect((await api(staff, "GET", "/admin/orders")).status).toBe(200);
     expect((await api(staff, "GET", "/admin/customers")).status).toBe(200);
     expect((await api(staff, "GET", "/admin/products")).status).toBe(200); // shop sales pick products
-    for (const [m, p] of [["GET", "/admin/profit"], ["GET", "/admin/expenses"], ["GET", "/admin/shipping"], ["GET", "/admin/admins"], ["GET", "/admin/discount-codes"], ["PUT", "/admin/site"], ["POST", "/admin/variants/bulk"], ["DELETE", "/admin/orders/00000000-0000-0000-0000-000000000000"]] as const) {
+    for (const [m, p] of [["GET", "/admin/profit"], ["GET", "/admin/expenses"], ["GET", "/admin/shipping"], ["GET", "/admin/admins"], ["GET", "/admin/discount-codes"], ["PUT", "/admin/site"], ["POST", "/admin/variants/bulk"], ["DELETE", "/admin/orders/00000000-0000-0000-0000-000000000000"], ["DELETE", "/admin/customers/00000000-0000-0000-0000-000000000000"]] as const) {
       const r = await api(staff, m, p, m === "GET" || m === "DELETE" ? undefined : {});
       expect([m, p, r.status, r.body?.error?.code]).toEqual([m, p, 403, "no_permission"]);
     }
