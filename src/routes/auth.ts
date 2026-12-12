@@ -1,5 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { getEnv } from "../env.js";
+import { verifyToken } from "../lib/auth.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { trustedClientIp } from "../lib/fingerprint.js";
 import { hit, LIMITS } from "../lib/rate-limit.js";
@@ -59,6 +60,8 @@ const RegisterBody = z
     email: z.string().email().max(200),
     password: z.string().min(8).max(200),
     name: z.string().trim().min(2).max(80).optional(),
+    /** Language of the storefront page the confirmation link opens (`/{locale}/account/confirmed`). */
+    locale: z.enum(["ar", "fr", "en"]).optional(),
   })
   .openapi("RegisterBody");
 const RegisterResult = z
@@ -84,13 +87,15 @@ authRoutes.openapi(
     },
   }),
   async (c) => {
-    const { email, password, name } = c.req.valid("json");
+    const { email, password, name, locale } = c.req.valid("json");
     await hit(c.get("db"), LIMITS.register(trustedClientIp(c.req.raw.headers)));
-    const { SUPABASE_URL, SUPABASE_ANON_KEY } = getEnv();
+    const { SUPABASE_URL, SUPABASE_ANON_KEY, WEB_ORIGIN } = getEnv();
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
-    const base = SUPABASE_URL.replace(/\/$/, "");
+    const url = new URL(`${SUPABASE_URL.replace(/\/$/, "")}/auth/v1/signup`);
+    // The confirmation email opens the storefront page that signs the new customer in (not the bare home page).
+    if (WEB_ORIGIN[0]) url.searchParams.set("redirect_to", `${WEB_ORIGIN[0]}/${locale ?? "ar"}/account/confirmed`);
     // `data` only fills user_metadata: nobody can give themselves the admin role by registering.
-    const res = await fetch(`${base}/auth/v1/signup`, {
+    const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY },
       body: JSON.stringify({ email, password, data: name ? { full_name: name } : {} }),
@@ -107,6 +112,35 @@ authRoutes.openapi(
       { confirmationRequired: false, session: { accessToken: body.access_token, expiresIn: body.expires_in ?? 3600, user: { id: body.user.id, email: body.user.email, role: "customer" as const } } },
       200,
     );
+  },
+);
+
+/**
+ * The confirmation link opens the storefront with a fresh session after "#"; the storefront hands the access token
+ * here to turn it into its usual sign-in (checked like any token, role read from the token itself).
+ */
+authRoutes.openapi(
+  createRoute({
+    method: "post",
+    path: "/auth/session",
+    tags: ["Auth"],
+    summary: "Turn the session from an email link (sign-up confirmation) into a sign-in",
+    request: { body: { required: true, content: { "application/json": { schema: z.object({ accessToken: z.string().min(20).max(4000) }).openapi("SessionBody") } } } },
+    responses: {
+      200: { description: "Signed in", content: { "application/json": { schema: LoginResult } } },
+      401: { description: "The link expired or was already used", content: { "application/json": { schema: ErrorSchema } } },
+    },
+  }),
+  async (c) => {
+    const { accessToken } = c.req.valid("json");
+    const claims = await verifyToken(accessToken).catch((e: unknown) => {
+      if (e instanceof ApiError && e.status === 401) throw new ApiError(401, "invalid_link", "This link expired or was already used.");
+      throw e;
+    });
+    if (!claims.sub || !claims.email) throw new ApiError(401, "invalid_link", "This link expired or was already used.");
+    const role = claims.app_metadata?.role === "admin" ? ("admin" as const) : ("customer" as const);
+    const expiresIn = Math.max(60, (claims.exp ?? 0) - Math.floor(Date.now() / 1000));
+    return c.json({ accessToken, expiresIn, user: { id: claims.sub, email: claims.email, role } }, 200);
   },
 );
 
