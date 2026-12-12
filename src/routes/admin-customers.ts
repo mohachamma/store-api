@@ -145,6 +145,34 @@ adminCustomerRoutes.openapi(
   },
 );
 
+adminCustomerRoutes.openapi(
+  createRoute({
+    method: "delete",
+    path: "/admin/customers/{id}",
+    tags: ["Admin"],
+    security,
+    summary: "Delete a customer for good: the sign-in account, profile, favorites and note. Their orders stay (as guest orders) for the books.",
+    request: { params: z.object({ id: z.string().uuid() }) },
+    responses: {
+      200: json(z.object({ ok: z.literal(true), ordersKept: z.number().int() }).openapi("DeleteCustomerResult"), "Deleted"),
+      409: { description: "This account is a dashboard team member (remove it from the team first)", content: { "application/json": { schema: ErrorSchema } } },
+      ...errors,
+    },
+  }),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    const db = c.get("db");
+    if (!(await db.query(`select 1 from public.customers where id = $1`, [id])).length) throw new ApiError(404, "not_found", "Customer not found");
+    const admins = c.get("admins");
+    if ((await admins.list()).some((a) => a.id === id)) throw new ApiError(409, "team_member", "This account is a team member: remove it from the team first");
+    await admins.deleteAccount(id);
+    const kept = await db.query<{ n: number }>(`select count(*)::int as n from public.orders where customer_id = $1`, [id]);
+    // Favorites go with the profile (cascade); orders are kept without the link (on delete set null).
+    await db.query(`delete from public.customers where id = $1`, [id]);
+    return c.json({ ok: true as const, ordersKept: Number(kept[0]?.n ?? 0) }, 200);
+  },
+);
+
 // ---------------------------------------------------------------------------
 // Repeat buyers and refused parcels, by phone fingerprint (no phone number is kept)
 // ---------------------------------------------------------------------------
