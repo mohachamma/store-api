@@ -2,7 +2,7 @@ import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "@hono/zod-openapi";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { reportError } from "./sentry.js";
+import { reportError, scrubText } from "./sentry.js";
 
 /** Single error shape returned by every endpoint. */
 export const ErrorSchema = z
@@ -60,7 +60,7 @@ export async function handleError(err: Error, c: Context) {
   if (pg === "P0002") return c.json(errorBody("conflict", "The item is not in the right state for this action"), 409);
   if (pg === "23505") return c.json(errorBody("conflict", "This value already exists"), 409);
   if (pg === "23503") return c.json(errorBody("conflict", "This item is linked to other data"), 409);
-  console.error("Unhandled error:", err.name, err.message);
+  console.error("Unhandled error:", err.name, scrubText(err.message ?? "").slice(0, 300));
   await reportError(err, { tags: { route: c.req.routePath } });
   return c.json(errorBody("internal_error", "Internal server error"), 500);
 }

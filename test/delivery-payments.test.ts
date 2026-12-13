@@ -178,7 +178,8 @@ describe("Yalidine adapter (against a fake server)", () => {
   it("reports a refusal without leaking the customer's data", async () => {
     const fake = (async () => new Response(JSON.stringify({ "1234": { success: false, message: "Commune introuvable" } }))) as unknown as typeof fetch;
     const y = yalidine({ fetch: fake, apiId: "a", apiToken: "b", fromWilaya: "Oran" });
-    await expect(y.createParcel(input)).rejects.toThrow("Commune introuvable");
+    // Yalidine's own text can repeat the customer's details: it never reaches our errors or logs.
+    await expect(y.createParcel(input)).rejects.toThrow(/^Yalidine refused the parcel$/);
     const fail = (async () => new Response("Amine Benali 0550123456", { status: 500 })) as unknown as typeof fetch;
     await expect(yalidine({ fetch: fail, apiId: "a", apiToken: "b", fromWilaya: "Oran" }).createParcel(input)).rejects.toThrow(/^Yalidine answered 500$/);
   });

@@ -79,7 +79,8 @@ export function yalidine(opts: { fetch?: FetchLike; apiId?: string; apiToken?: s
       if (i.deliveryType === "desk") parcel.stopdesk_id = await stopdeskId(i.communeName);
       const out = (await call("/parcels/", { method: "POST", body: [parcel] })) as Record<string, { success?: boolean; tracking?: string; message?: string }> | null;
       const r = out?.[String(i.orderNumber)];
-      if (!r?.success || !r.tracking) throw new DeliveryError(`Yalidine refused the parcel${r?.message ? `: ${r.message}` : ""}`);
+      if (!r?.success || !r.tracking) // Yalidine's own text may repeat the customer's name, phone or address: never carried into our errors or logs.
+        throw new DeliveryError("Yalidine refused the parcel");
       return { trackingNumber: r.tracking, status: "created" };
     },
     async getTracking(tracking) {

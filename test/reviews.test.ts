@@ -10,7 +10,7 @@ let app: ReturnType<typeof createApp>;
 let pg: Awaited<ReturnType<typeof createTestDb>>["pg"];
 let adminToken: string;
 const uploads: string[] = [];
-const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+const PNG = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64")); // a real 1×1 PNG
 
 async function api(method: string, path: string, json?: unknown, token?: string) {
   const headers: Record<string, string> = {};

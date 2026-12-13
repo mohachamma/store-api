@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { getEnv } from "../env.js";
 
 /**
@@ -19,13 +19,22 @@ export const ipKey = (ip: string | null | undefined) => (ip ? hmac("ip", ip.trim
 /** Short, harmless label for a fingerprint, to tell buyers apart on screen ("A3F9-12BC"). */
 export const buyerCode = (key: string) => `${key.slice(0, 4)}-${key.slice(4, 8)}`.toUpperCase();
 
+/** Compares a secret sent by a caller with the expected one in constant time (no timing hint about how much matched). */
+export function sameSecret(sent: string | null | undefined, expected: string | null | undefined): boolean {
+  if (!sent || !expected) return false;
+  // Hash both first: equal lengths for timingSafeEqual, and the length of the real secret is not revealed either.
+  const a = createHash("sha256").update(sent).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
 /**
  * The visitor's IP, as forwarded by the storefront. Only believed when the storefront proves who it is (shared secret);
  * otherwise we would only see the storefront's own server (or an address anyone could invent).
  */
 export function trustedClientIp(headers: { get(name: string): string | undefined | null }): string | null {
   const secret = getEnv().STOREFRONT_SECRET;
-  if (!secret || headers.get("x-storefront-secret") !== secret) return null;
+  if (!sameSecret(headers.get("x-storefront-secret"), secret)) return null;
   const ip = (headers.get("x-client-ip") ?? "").trim();
   return /^[0-9a-fA-F:.]{3,45}$/.test(ip) ? ip : null;
 }
@@ -40,7 +49,7 @@ export function limitIp(headers: { get(name: string): string | undefined | null 
   const forwarded = trustedClientIp(headers);
   if (forwarded) return forwarded;
   const secret = getEnv().STOREFRONT_SECRET;
-  if (secret && headers.get("x-storefront-secret") === secret) return null;
+  if (sameSecret(headers.get("x-storefront-secret"), secret)) return null;
   if (process.env.VERCEL !== "1") return null;
   const ip = (headers.get("x-real-ip") ?? "").trim();
   return /^[0-9a-fA-F:.]{3,45}$/.test(ip) ? ip : null;

@@ -4,6 +4,7 @@ import { hit, LIMITS } from "../lib/rate-limit.js";
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LOCALES, LocaleQuery, pick } from "../lib/i18n.js";
+import { stripImageMetadata } from "../lib/image-clean.js";
 import { extensionFor, sniffImageType } from "../lib/image-sniff.js";
 import { imageUrl } from "../lib/media.js";
 import { cleanBody, cleanName, REVIEW_COLUMNS, reviewOut, reviewSettings, type ReviewRow } from "../lib/reviews.js";
@@ -163,7 +164,10 @@ reviewRoutes.openapi(
       const bytes = new Uint8Array(await f.arrayBuffer());
       const type = sniffImageType(bytes);
       if (!type) throw new ApiError(422, "invalid_photo", "Photos must be PNG, JPEG, WebP or GIF");
-      photos.push({ bytes, type });
+      // Photos are public: drop the hidden data first (EXIF can hold the GPS position of the customer's home).
+      const clean = stripImageMetadata(bytes, type);
+      if (!clean) throw new ApiError(422, "invalid_photo", "This photo file is damaged");
+      photos.push({ bytes: clean, type });
     }
 
     const item = (

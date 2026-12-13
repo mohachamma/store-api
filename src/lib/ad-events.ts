@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { scrubText } from "./sentry.js";
+import { sameSecret } from "./fingerprint.js";
 import { z } from "@hono/zod-openapi";
 import { getEnv } from "../env.js";
 import { getSetting } from "./catalog.js";
@@ -122,7 +124,7 @@ export function buildAdMatch(
 /** The visitor's browser name, as forwarded by the storefront (trusted only with the shared secret, like the IP). */
 export function trustedClientUa(headers: { get(name: string): string | undefined | null }): string | null {
   const secret = getEnv().STOREFRONT_SECRET;
-  if (!secret || headers.get("x-storefront-secret") !== secret) return null;
+  if (!sameSecret(headers.get("x-storefront-secret"), secret)) return null;
   const ua = (headers.get("x-client-ua") ?? "").trim();
   return ua && ua.length <= 400 && !/[\r\n]/.test(ua) ? ua : null;
 }
@@ -248,7 +250,7 @@ export async function sendPurchase(db: Db, orderId: string, moment: PurchaseMome
         const r = results[i]!;
         // Only the platform's short error text is kept (never the payload: it holds the buyer's hashed data).
         events[p] = { status: r.ok ? "sent" : "failed", at: new Date().toISOString(), tries: (events[p]?.tries ?? 0) + 1, ...(r.ok ? {} : { error: r.error }) };
-        if (!r.ok) console.warn(`Ad event to ${p} failed for an order:`, r.error);
+        if (!r.ok) console.warn(`Ad event to ${p} failed for an order:`, scrubText(String(r.error ?? "")).slice(0, 200));
       });
     }
     const done = activePlatforms(t).every((p) => events[p]?.status === "sent");
