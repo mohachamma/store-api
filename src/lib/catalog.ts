@@ -1,7 +1,7 @@
 import type { Db } from "./db.js";
 import { pick, pickOrNull, type Locale } from "./i18n.js";
 import { swatchHex } from "./colors.js";
-import { imageUrl } from "./media.js";
+import { imageUrl, isOwnImage } from "./media.js";
 
 /** Sizes sort in garment order, then numerically (shoes). */
 export const SIZE_RANK = `coalesce(array_position(array['XXS','XS','S','M','L','XL','XXL','XXXL'], v.size), 100), v.size`;
@@ -73,7 +73,8 @@ export async function getSetting(db: Db, key: string): Promise<Record<string, un
 export const DEFAULT_BRAND_NAME = "Store";
 export async function getBrand(db: Db): Promise<{ name: string; logoUrl: string | null; iconUrl: string | null }> {
   const v = (await getSetting(db, "brand")) as { name?: string; logo_path?: string | null; icon_path?: string | null } | null;
-  return { name: v?.name?.trim() || DEFAULT_BRAND_NAME, logoUrl: imageUrl(v?.logo_path), iconUrl: imageUrl(v?.icon_path) };
+  const own = (p: string | null | undefined) => (isOwnImage(p) ? imageUrl(p) : null);
+  return { name: v?.name?.trim() || DEFAULT_BRAND_NAME, logoUrl: own(v?.logo_path), iconUrl: own(v?.icon_path) };
 }
 
 export const DEFAULT_STRIP = {

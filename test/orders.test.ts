@@ -172,6 +172,18 @@ describe("one order per checkout attempt (Idempotency-Key)", () => {
     expect(await count()).toBe(ordersBefore + 1);
   });
 
+  it("the same key with another phone never returns someone else's order, and the raw key is not stored", async () => {
+    const key = { "idempotency-key": "attempt-0004-abcdef" };
+    const mine = await api("POST", "/orders", await body(nextPhone()), undefined, key);
+    const other = await api("POST", "/orders", await body(nextPhone()), undefined, key);
+    expect([mine.status, other.status]).toEqual([200, 200]);
+    expect(other.body.orderNumber).not.toBe(mine.body.orderNumber);
+    expect(other.body.token).not.toBe(mine.body.token);
+    const stored = await pg.query<{ k: string }>(`select idempotency_key as k from orders where order_number = $1`, [mine.body.orderNumber]);
+    expect(stored.rows[0]!.k).toMatch(/^[0-9a-f]{64}$/);
+    expect(stored.rows[0]!.k).not.toContain("attempt-0004");
+  });
+
   it("refuses malformed keys", async () => {
     expect((await api("POST", "/orders", await body(nextPhone()), undefined, { "idempotency-key": "bad key!" })).status).toBe(422);
   });

@@ -6,7 +6,7 @@ import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { full, I18nSchema, OptionalI18nSchema, toJson } from "../lib/i18n.js";
 import { stripImageMetadata } from "../lib/image-clean.js";
 import { extensionFor, sniffImageType } from "../lib/image-sniff.js";
-import { imageUrl, toStoredPath } from "../lib/media.js";
+import { imageUrl, isOwnImage, toStoredPath } from "../lib/media.js";
 import type { AppEnv } from "../lib/types.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
@@ -292,7 +292,11 @@ adminRoutes.openapi(
   createRoute({ method: "put", path: "/admin/brand", tags: ["Admin"], security, summary: "Change the store's name and logo (shown on the storefront)", request: { body: body(BrandSettings) }, responses: { 200: json(Ok, "Saved"), ...errors } }),
   async (c) => {
     const b = c.req.valid("json");
-    await upsertSetting(c.get("db"), "brand", { name: b.name, logo_path: toStoredPath(b.logoUrl), icon_path: toStoredPath(b.iconUrl) });
+    const logo = toStoredPath(b.logoUrl);
+    const icon = toStoredPath(b.iconUrl);
+    // The storefront's server downloads the icon to make the tab / home-screen icons: only our own uploads are accepted.
+    for (const v of [logo, icon]) if (v !== null && !isOwnImage(v)) throw new ApiError(422, "not_uploaded", "Upload the image with the dashboard first (images from other sites are not accepted here)");
+    await upsertSetting(c.get("db"), "brand", { name: b.name, logo_path: logo, icon_path: icon });
     return c.json({ ok: true as const }, 200);
   },
 );
