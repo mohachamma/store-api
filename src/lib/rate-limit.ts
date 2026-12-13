@@ -53,4 +53,13 @@ export const LIMITS = {
   newsletter: (ip: string | null): Limit[] => (ip ? [{ bucket: `newsletter:ip:${idKey(ip)}`, max: 10, windowSeconds: HOUR }] : []),
   stockAlert: (ip: string | null): Limit[] => (ip ? [{ bucket: `stock:ip:${idKey(ip)}`, max: 30, windowSeconds: HOUR }] : []),
   review: (ip: string | null): Limit[] => (ip ? [{ bucket: `review:ip:${idKey(ip)}`, max: 20, windowSeconds: HOUR }] : []),
+  /** Generous: many Algerian mobile customers share one address (carrier NAT). Stops scripts that reserve the stock with fake orders. */
+  order: (ip: string | null): Limit[] =>
+    ip
+      ? [
+          { bucket: `order:ip:${idKey(ip)}`, max: 15, windowSeconds: HOUR },
+          { bucket: `order-day:ip:${idKey(ip)}`, max: 40, windowSeconds: 24 * HOUR },
+        ]
+      : [],
+  quote: (ip: string | null): Limit[] => (ip ? [{ bucket: `quote:ip:${idKey(ip)}`, max: 300, windowSeconds: 10 * MIN }] : []),
 };

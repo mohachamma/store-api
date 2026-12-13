@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
-import { trustedClientIp } from "../lib/fingerprint.js";
+import { limitIp } from "../lib/fingerprint.js";
 import { hit, LIMITS } from "../lib/rate-limit.js";
 import { getEnv } from "../env.js";
 import { colorWord } from "../lib/colors.js";
@@ -49,7 +49,7 @@ stockAlertRoutes.openapi(
   async (c) => {
     const db = c.get("db");
     const b = c.req.valid("json");
-    await hit(db, LIMITS.stockAlert(trustedClientIp(c.req.raw.headers)));
+    await hit(db, LIMITS.stockAlert(limitIp(c.req.raw.headers)));
     const phone = normalizePhone(b.phone);
     if (!phone) throw new ApiError(422, "invalid_phone", "Enter a valid Algerian phone number");
     const v = await db.query<{ stock: number }>(

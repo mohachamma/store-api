@@ -30,6 +30,6 @@ Customer name, phone, commune and address can exist **only while an order is `pe
 `expire_pending_orders(days)` (for the Vercel Cron cleanup) cancels stale pending orders. These functions are executable by the service role only.
 
 ## Access model
-- The API uses the **service role** (bypasses RLS). RLS still protects every table against the anon/authenticated keys:
-  public can read published catalog data only; customers see their own profile, favorites and orders; admins (`app_metadata.role = 'admin'`) can do everything.
-- `discount_codes`, `orders`, `order_items`, `admin_events` are never readable by anonymous visitors.
+- Only the API touches the database, with its own connection (the `postgres` role, owner of the tables). The storefront and the dashboard never use Supabase's REST/GraphQL API (PostgREST).
+- Since `…_close_data_api.sql` (API 0.42.1) the client roles `anon` and `authenticated` have **no privilege** on any table, sequence or function in `public`, no policy is left, and later migrations stay closed (default privileges revoked). RLS stays enabled on every table as a second lock.
+- Do **not** add policies or grants for `anon` / `authenticated`: the team permissions, cost prices and private notes are only enforced by the API (`test/db.test.ts` fails if anything is reachable).
