@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { z } from "@hono/zod-openapi";
 import { buildAdMatch, type AdMatch, type AdMatchInput } from "./ad-events.js";
 import type { Db, Query } from "./db.js";
@@ -82,6 +83,14 @@ export function normalizePhone(raw: string): string | null {
   else if (p.startsWith("00213")) p = "0" + p.slice(5);
   else if (p.startsWith("213") && p.length === 12) p = "0" + p.slice(3);
   return /^0[2-7]\d{7,8}$/.test(p) ? p : null;
+}
+
+/**
+ * What we store for an Idempotency-Key: a one-way hash of the key together with the buyer's phone, so a repeated key only
+ * replays an order placed with the same phone (never someone else's order and its token), and the raw key is never kept.
+ */
+export function attemptKey(key: string, phone: string): string {
+  return createHash("sha256").update(`order-attempt\n${key}\n${normalizePhone(phone) ?? phone.trim()}`).digest("hex");
 }
 
 const adMatchJson = (m: AdMatch | null) => (m ? JSON.stringify(m) : null);

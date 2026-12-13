@@ -8,7 +8,7 @@ import { getSetting } from "../lib/catalog.js";
 import { AdMatchInput, sendPurchase, trustedClientUa } from "../lib/ad-events.js";
 import { ipKey, trustedClientIp, limitIp } from "../lib/fingerprint.js";
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
-import { computeQuote, createOrder } from "../lib/orders.js";
+import { attemptKey, computeQuote, createOrder } from "../lib/orders.js";
 import { syncTracking } from "../lib/tracking.js";
 import { loadMessages, render, waLink } from "../lib/whatsapp.js";
 import type { AppEnv } from "../lib/types.js";
@@ -173,7 +173,10 @@ orderRoutes.openapi(
   async (c) => {
     const b = c.req.valid("json");
     const db = c.get("db");
-    const key = c.req.valid("header")["idempotency-key"] ?? null;
+    const sentKey = c.req.valid("header")["idempotency-key"] ?? null;
+    // Stored as a one-way hash of the key AND the phone: the same key sent with another phone number never answers with
+    // somebody else's order (nor its secret token), whoever guessed or copied the key.
+    const key = sentKey ? attemptKey(sentKey, b.customer.phone) : null;
     // Same checkout attempt sent again: answer with the order already placed (nothing is reserved or charged twice).
     const replay = async () => {
       if (!key) return null;

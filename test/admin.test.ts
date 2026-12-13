@@ -76,6 +76,21 @@ describe("store name and logo", () => {
     await call("PUT", "/admin/brand", { json: { name: "Elbess", logoUrl: null } });
     expect((await site()).brand).toEqual({ name: "Elbess", logoUrl: null, iconUrl: null });
   });
+
+  it("only takes our own uploads for the logo and the icon (the storefront's server downloads the icon)", async () => {
+    for (const bad of ["https://evil.example.org/icon.png", "http://169.254.169.254/latest/meta-data", "//evil.example.org/x.png", "uploads/../../etc/passwd", "javascript:alert(1)"]) {
+      const r = await call("PUT", "/admin/brand", { json: { name: "Elbess", logoUrl: null, iconUrl: bad } });
+      expect(r.status, bad).toBe(422);
+      expect(r.body.error.code).toBe("not_uploaded");
+      expect((await call("PUT", "/admin/brand", { json: { name: "Elbess", logoUrl: bad } })).status, bad).toBe(422);
+    }
+    expect((await call("PUT", "/admin/brand", { json: { name: "Elbess", logoUrl: "/placeholders/logo.svg", iconUrl: "uploads/2026/12/icon.webp" } })).status).toBe(200);
+    expect((await call("GET", "/catalog/site", { token: null })).body.brand.iconUrl).toBe("https://img.example.com/uploads/2026/12/icon.webp");
+    // a value saved before this rule (another site's address) is never handed to the storefront
+    await pg.query(`update site_settings set value = jsonb_set(value, '{icon_path}', '"https://evil.example.org/i.png"') where key = 'brand'`);
+    expect((await call("GET", "/catalog/site", { token: null })).body.brand.iconUrl).toBeNull();
+    await call("PUT", "/admin/brand", { json: { name: "Elbess", logoUrl: null } });
+  });
 });
 
 describe("admin authentication", () => {
