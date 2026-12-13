@@ -2,7 +2,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { getEnv } from "../env.js";
 import { verifyToken } from "../lib/auth.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
-import { trustedClientIp } from "../lib/fingerprint.js";
+import { limitIp } from "../lib/fingerprint.js";
 import { hit, LIMITS } from "../lib/rate-limit.js";
 import type { AppEnv } from "../lib/types.js";
 
@@ -37,7 +37,7 @@ authRoutes.openapi(
   }),
   async (c) => {
     const { email, password } = c.req.valid("json");
-    await hit(c.get("db"), LIMITS.login(email, trustedClientIp(c.req.raw.headers)));
+    await hit(c.get("db"), LIMITS.login(email, limitIp(c.req.raw.headers)));
     const { SUPABASE_URL, SUPABASE_ANON_KEY } = getEnv();
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
 
@@ -88,7 +88,7 @@ authRoutes.openapi(
   }),
   async (c) => {
     const { email, password, name, locale } = c.req.valid("json");
-    await hit(c.get("db"), LIMITS.register(trustedClientIp(c.req.raw.headers)));
+    await hit(c.get("db"), LIMITS.register(limitIp(c.req.raw.headers)));
     const { SUPABASE_URL, SUPABASE_ANON_KEY, WEB_ORIGIN } = getEnv();
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
     const url = new URL(`${SUPABASE_URL.replace(/\/$/, "")}/auth/v1/signup`);
@@ -183,7 +183,7 @@ authRoutes.openapi(
     const { email, locale, app } = c.req.valid("json");
     const env = getEnv();
     if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
-    await hit(c.get("db"), LIMITS.forgot(email, trustedClientIp(c.req.raw.headers)));
+    await hit(c.get("db"), LIMITS.forgot(email, limitIp(c.req.raw.headers)));
     const origin = (app === "admin" ? env.ADMIN_ORIGIN : env.WEB_ORIGIN)[0];
     if (!origin) throw new ApiError(503, "service_unavailable", "The app address is not configured");
     const redirect = app === "admin" ? `${origin}/reset-password` : `${origin}/${locale}/account/reset`;
@@ -220,7 +220,7 @@ authRoutes.openapi(
     const { accessToken, password } = c.req.valid("json");
     const env = getEnv();
     if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
-    await hit(c.get("db"), LIMITS.reset(trustedClientIp(c.req.raw.headers)));
+    await hit(c.get("db"), LIMITS.reset(limitIp(c.req.raw.headers)));
     const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/user`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${accessToken}` },

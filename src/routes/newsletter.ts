@@ -1,6 +1,6 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ErrorSchema } from "../lib/errors.js";
-import { trustedClientIp } from "../lib/fingerprint.js";
+import { limitIp } from "../lib/fingerprint.js";
 import { hit, LIMITS } from "../lib/rate-limit.js";
 import type { AppEnv } from "../lib/types.js";
 
@@ -20,7 +20,7 @@ newsletterRoutes.openapi(
     },
   }),
   async (c) => {
-    await hit(c.get("db"), LIMITS.newsletter(trustedClientIp(c.req.raw.headers)));
+    await hit(c.get("db"), LIMITS.newsletter(limitIp(c.req.raw.headers)));
     await c.get("db").query(`insert into public.newsletter_subscribers (email) values ($1) on conflict (email) do nothing`, [c.req.valid("json").email]);
     return c.json({ ok: true as const }, 200);
   },

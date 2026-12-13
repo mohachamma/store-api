@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { trustedClientIp } from "../lib/fingerprint.js";
+import { limitIp } from "../lib/fingerprint.js";
 import { hit, LIMITS } from "../lib/rate-limit.js";
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
@@ -138,7 +138,7 @@ reviewRoutes.openapi(
   }),
   async (c) => {
     const db = c.get("db");
-    await hit(db, LIMITS.review(trustedClientIp(c.req.raw.headers)));
+    await hit(db, LIMITS.review(limitIp(c.req.raw.headers)));
     const { orderNumber } = c.req.valid("param");
     const { token } = c.req.valid("query");
     const settings = await reviewSettings(db);

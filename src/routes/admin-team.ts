@@ -92,7 +92,12 @@ adminTeamRoutes.openapi(
     const access = await accessMap(c.get("db"), list.map((u) => u.id));
     if (managers(list.filter((u) => u.id !== id), access).length === 0) throw new ApiError(409, "last_manager", "Someone must keep the right to manage the team");
     await admins.demote(id);
-    await c.get("db").query(`delete from public.admin_permissions where user_id = $1`, [id]);
+    // Keep a row with NO permissions (never delete it): the person's current sign-in still says "admin" until it expires,
+    // and a member without a row counts as an owner (the admins from before team permissions).
+    await c.get("db").query(
+      `insert into public.admin_permissions (user_id, role, permissions) values ($1, 'custom', '{}') on conflict (user_id) do update set role = 'custom', permissions = '{}'`,
+      [id],
+    );
     return c.json({ ok: true as const }, 200);
   },
 );

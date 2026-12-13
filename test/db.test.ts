@@ -70,60 +70,53 @@ describe("row level security", () => {
     expect(rows).toEqual([]);
   });
 
-  it("lets anonymous visitors read only published catalog data", async () => {
-    await db.exec(`insert into products (slug, name, category_id) values ('draft-item', '{"ar":"مسودة"}', (select id from categories limit 1))`);
-    const slugs = await as("anon", {}, async () => (await db.query<{ slug: string }>("select slug from products")).rows.map((r) => r.slug));
-    expect(slugs).toHaveLength(16);
-    expect(slugs).not.toContain("draft-item");
-    expect(await as("anon", {}, () => count("select count(*) n from product_variants"))).toBeGreaterThan(0);
-    await db.exec(`delete from products where slug = 'draft-item'`);
+  // The storefront and the dashboard go through the API only: Supabase's direct REST access (anon / authenticated) is closed.
+  const tables = async () =>
+    (await db.query<{ relname: string }>(`select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r' order by 1`)).rows.map((r) => r.relname);
+  const customer = { sub: "00000000-0000-0000-0000-0000000000bb", app_metadata: { role: "customer" } };
+
+  it("leaves no policy in public", async () => {
+    expect(await count(`select count(*) n from pg_policies where schemaname = 'public'`)).toBe(0);
   });
 
-  it("hides orders, discount codes and events from anonymous visitors", async () => {
-    for (const t of ["orders", "order_items", "discount_codes", "admin_events", "customers", "newsletter_subscribers"]) {
-      expect(await as("anon", {}, () => count(`select count(*) n from ${t}`))).toBe(0);
+  it("gives the client roles no privilege on any table, sequence or function", async () => {
+    for (const role of ["anon", "authenticated"]) {
+      const { rows } = await db.query<{ relname: string }>(
+        `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+          where n.nspname = 'public' and c.relkind in ('r', 'S')
+            and (has_table_privilege('${role}', c.oid, 'select') or has_table_privilege('${role}', c.oid, 'insert')
+              or has_table_privilege('${role}', c.oid, 'update') or has_table_privilege('${role}', c.oid, 'delete'))`,
+      );
+      expect(rows, role).toEqual([]);
+      const fns = await db.query<{ proname: string }>(
+        `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = 'public' and exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+            where a.grantee = (select oid from pg_roles where rolname = '${role}'))`,
+      );
+      expect(fns.rows, role).toEqual([]);
     }
   });
 
-  it("hides inactive brands and exposes the brands strip settings", async () => {
-    expect(await as("anon", {}, () => count("select count(*) n from brands"))).toBe(8);
-    await db.exec(`update brands set is_active = false where slug = 'atlas'`);
-    expect(await as("anon", {}, () => count("select count(*) n from brands"))).toBe(7);
-    expect(await as("authenticated", admin, () => count("select count(*) n from brands"))).toBe(8);
-    await db.exec(`update brands set is_active = true where slug = 'atlas'`);
-    const strip = await as("anon", {}, async () => (await db.query<{ value: Record<string, unknown> }>(`select value from site_settings where key = 'brands_strip'`)).rows[0]?.value);
-    expect(strip).toMatchObject({ enabled: true, animated: true, speed: 30, pause_on_hover: true });
+  it("refuses every table to visitors, customers and even dashboard members through the direct API", async () => {
+    for (const t of await tables()) {
+      await expect(as("anon", {}, () => db.query(`select 1 from public.${t} limit 1`)), `anon ${t}`).rejects.toThrow(/permission denied/);
+      await expect(as("authenticated", customer, () => db.query(`select 1 from public.${t} limit 1`)), `customer ${t}`).rejects.toThrow(/permission denied/);
+      await expect(as("authenticated", admin, () => db.query(`select 1 from public.${t} limit 1`)), `admin ${t}`).rejects.toThrow(/permission denied/);
+    }
+    // The cases that were open before: team permissions, cost prices, the owner's private note.
+    await expect(as("authenticated", admin, () => db.exec(`delete from public.admin_permissions`))).rejects.toThrow(/permission denied/);
+    await expect(as("anon", {}, () => db.query(`select cost_price from public.product_variants`))).rejects.toThrow(/permission denied/);
+    await expect(as("authenticated", customer, () => db.exec(`update public.customers set admin_note = 'x'`))).rejects.toThrow(/permission denied/);
   });
 
-  it("shows offers to visitors only while active and inside their schedule", async () => {
-    expect(await as("anon", {}, () => count("select count(*) n from offers"))).toBe(1);
-    await db.exec(`update offers set ends_at = now() - interval '1 hour', show_countdown = false`);
-    expect(await as("anon", {}, () => count("select count(*) n from offers"))).toBe(0); // expired
-    expect(await as("authenticated", admin, () => count("select count(*) n from offers"))).toBe(1);
-    await db.exec(`update offers set ends_at = now() + interval '7 days', is_active = false`);
-    expect(await as("anon", {}, () => count("select count(*) n from offers"))).toBe(0); // switched off
-    await db.exec(`update offers set is_active = true, show_countdown = true`);
-    expect(await as("anon", {}, () => count("select count(*) n from offers"))).toBe(1);
-    await expect(db.exec(`update offers set ends_at = null`)).rejects.toThrow(); // countdown needs an end date
+  it("keeps the closed state for tables created by later migrations", async () => {
+    await db.exec(`create table public.later_table (id int primary key)`);
+    expect(await count(`select (has_table_privilege('anon', 'public.later_table', 'select') or has_table_privilege('authenticated', 'public.later_table', 'select'))::int n`)).toBe(0);
+    await db.exec(`drop table public.later_table`);
   });
 
-  it("only exposes whitelisted site settings", async () => {
-    await db.exec(`insert into site_settings (key, value) values ('secret_note', '"x"')`);
-    const keys = await as("anon", {}, async () => (await db.query<{ key: string }>("select key from site_settings order by key")).rows.map((r) => r.key));
-    expect(keys).toEqual(["announcement", "brands_strip", "draft_notice", "kids_page", "men_page", "newsletter", "sale_page", "store_info", "why_us", "women_page"]);
-    await db.exec(`delete from site_settings where key = 'secret_note'`);
-  });
-
-  it("does not let anonymous visitors write", async () => {
-    await expect(as("anon", {}, () => db.exec(`update products set is_published = false`))).resolves.not.toThrow();
-    expect(await count("select count(*) n from products where is_published")).toBe(16); // RLS filtered every row
-    await expect(as("anon", {}, () => db.exec(`insert into brands (slug, name) values ('x', 'x')`))).rejects.toThrow();
-  });
-
-  it("gives admins full access based on app_metadata.role", async () => {
-    expect(await as("authenticated", admin, () => count("select count(*) n from discount_codes"))).toBe(1);
-    const notAdmin = { sub: "00000000-0000-0000-0000-0000000000bb", app_metadata: { role: "customer" } };
-    expect(await as("authenticated", notAdmin, () => count("select count(*) n from discount_codes"))).toBe(0);
+  it("still requires an end date for an offer countdown", async () => {
+    await expect(db.exec(`update offers set show_countdown = true, ends_at = null`)).rejects.toThrow();
   });
 });
 
@@ -214,16 +207,6 @@ describe("orders and privacy", () => {
     const status = async (id: string) => ((await db.query<{ status: string }>(`select status from orders where id = '${id}'`)).rows[0] as { status: string }).status;
     expect(await status(oldId)).toBe("cancelled");
     expect(await status(freshId)).toBe("pending");
-  });
-
-  it("lets a customer read only their own orders", async () => {
-    const me = "00000000-0000-0000-0000-0000000000c1";
-    const other = "00000000-0000-0000-0000-0000000000c2";
-    await db.exec(`insert into auth.users (id) values ('${me}'), ('${other}'); insert into customers (id) values ('${me}'), ('${other}');`);
-    const id = await newOrder();
-    await db.exec(`update orders set customer_id = '${me}' where id = '${id}'`);
-    expect(await as("authenticated", { sub: me, app_metadata: { role: "customer" } }, () => count(`select count(*) n from orders where id = '${id}'`))).toBe(1);
-    expect(await as("authenticated", { sub: other, app_metadata: { role: "customer" } }, () => count(`select count(*) n from orders where id = '${id}'`))).toBe(0);
   });
 });
 

@@ -104,7 +104,7 @@ describe("team permissions", () => {
     expect((await api(staff, "GET", "/admin/profit")).status).toBe(200);
   });
 
-  it("nobody changes their own access; another owner can; removing a member drops their row", async () => {
+  it("nobody changes their own access; another owner can; removing a member leaves them no permission", async () => {
     expect((await api(owner, "PUT", `/admin/admins/${OWNER}/access`, { role: "orders" })).status).toBe(409);
     const inv = await api(owner, "POST", "/admin/admins", { email: "second@store.test", role: "owner" });
     const second = await sign(inv.body.id);
@@ -113,7 +113,28 @@ describe("team permissions", () => {
     expect((await api(owner, "GET", "/admin/admins")).status).toBe(403);
     expect((await api(second, "PUT", `/admin/admins/${OWNER}/access`, { role: "owner" })).status).toBe(200);
     expect((await api(owner, "DELETE", `/admin/admins/${inv.body.id}`)).status).toBe(200);
-    expect((await pg.query(`select 1 from admin_permissions where user_id = $1`, [inv.body.id])).rows).toHaveLength(0);
+    expect((await pg.query(`select role, permissions from admin_permissions where user_id = $1`, [inv.body.id])).rows).toEqual([{ role: "custom", permissions: [] }]);
+  });
+
+  it("a removed member's sign-in (still 'admin' until it expires) opens nothing and cannot re-add itself", async () => {
+    const inv = await api(owner, "POST", "/admin/admins", { email: "fired@store.test", role: "orders" });
+    expect(inv.status).toBe(201);
+    const old = await sign(inv.body.id); // the token they had before being removed
+    expect((await api(old, "GET", "/admin/orders")).status).toBe(200);
+    expect((await api(owner, "DELETE", `/admin/admins/${inv.body.id}`)).status).toBe(200);
+    for (const [method, path, body] of [
+      ["GET", "/admin/orders"],
+      ["GET", "/admin/profit"],
+      ["GET", "/admin/admins"],
+      ["POST", "/admin/admins", { email: "fired@store.test", role: "owner" }],
+      ["PUT", "/admin/store-info", {}],
+    ] as const) {
+      expect((await api(old, method, path, body)).status, `${method} ${path}`).toBe(403);
+    }
+    expect((await api(old, "GET", "/admin/me")).body).toMatchObject({ role: "custom", permissions: [] });
+    // The owner can bring them back: the row gets the chosen role again.
+    expect((await api(owner, "POST", "/admin/admins", { email: "fired@store.test", role: "orders" })).status).toBe(201);
+    expect((await api(old, "GET", "/admin/orders")).status).toBe(200);
   });
 
   it("the owner creates a member with a password and can reset it; staff cannot reset an owner's", async () => {

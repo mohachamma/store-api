@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { resetEnvCache } from "../src/env.js";
 import { createTestDb } from "./helpers/db.js";
+import { idKey } from "../src/lib/rate-limit.js";
 
 const SECRET = "test-secret-test-secret-test-secret-123";
 let app: ReturnType<typeof createApp>;
@@ -343,5 +344,61 @@ describe("admin: statistics and notifications", () => {
     expect(after.unreadCount).toBe(0);
     await place([{ sku: "HEAVY-TEE-BLACK-L", qty: 1 }]);
     expect((await admin("GET", "/admin/events")).body.unreadCount).toBe(1);
+  });
+});
+
+describe("per-address limit on orders (direct calls cannot dodge it)", () => {
+  const STORE = "storefront-secret-for-tests-123";
+  const fill = async (ip: string, hits: number) =>
+    pg.query(`insert into rate_limits (bucket, hits, reset_at) values ($1, $2, now() + interval '1 hour') on conflict (bucket) do update set hits = excluded.hits, reset_at = excluded.reset_at`, [
+      `order:ip:${idKey(ip)}`,
+      hits,
+    ]);
+  const order = async (headers: Record<string, string>) => {
+    const v = (await variant("HEAVY-TEE-CREAM-M")).id;
+    return api("POST", "/orders", { items: [{ variantId: v, quantity: 1 }], wilayaCode: 16, deliveryType: "home", customer: { name: "Test Customer", phone: nextPhone(), communeId: await communeOf(16), address: "12 rue des Tests" } }, undefined, headers);
+  };
+
+  beforeAll(() => {
+    process.env.STOREFRONT_SECRET = STORE;
+    process.env.VERCEL = "1";
+    resetEnvCache();
+  });
+  afterAll(() => {
+    delete process.env.STOREFRONT_SECRET;
+    delete process.env.VERCEL;
+    resetEnvCache();
+  });
+
+  it("counts a direct call by the address Vercel saw, even with a new phone number each time", async () => {
+    await fill("203.0.113.9", 15);
+    const r = await order({ "x-real-ip": "203.0.113.9" });
+    expect(r.status).toBe(429);
+    expect(r.body.error.code).toBe("rate_limited");
+    expect((await order({ "x-real-ip": "203.0.113.10" })).status).toBe(200);
+  });
+
+  it("counts storefront orders by the visitor's forwarded address, never by the storefront's own server", async () => {
+    await fill("198.51.100.7", 15);
+    // The storefront's server address is full, but each visitor has their own bucket.
+    expect((await order({ "x-real-ip": "198.51.100.7", "x-storefront-secret": STORE, "x-client-ip": "192.0.2.44" })).status).toBe(200);
+    expect((await order({ "x-real-ip": "198.51.100.7", "x-storefront-secret": STORE })).status).toBe(200);
+    await fill("192.0.2.44", 15);
+    expect((await order({ "x-storefront-secret": STORE, "x-client-ip": "192.0.2.44" })).status).toBe(429);
+  });
+
+  it("does not trust x-real-ip outside Vercel (anyone could write it)", async () => {
+    delete process.env.VERCEL;
+    await fill("203.0.113.9", 15);
+    expect((await order({ "x-real-ip": "203.0.113.9" })).status).toBe(200);
+    process.env.VERCEL = "1";
+  });
+
+  it("limits quotes and the other public forms the same way", async () => {
+    await pg.query(`insert into rate_limits (bucket, hits, reset_at) values ($1, 300, now() + interval '10 minutes') on conflict (bucket) do update set hits = 300`, [`quote:ip:${idKey("203.0.113.20")}`]);
+    const v = (await variant("HEAVY-TEE-CREAM-M")).id;
+    expect((await api("POST", "/orders/quote", { items: [{ variantId: v, quantity: 1 }], wilayaCode: 16, deliveryType: "home" }, undefined, { "x-real-ip": "203.0.113.20" })).status).toBe(429);
+    await pg.query(`insert into rate_limits (bucket, hits, reset_at) values ($1, 10, now() + interval '1 hour') on conflict (bucket) do update set hits = 10`, [`newsletter:ip:${idKey("203.0.113.21")}`]);
+    expect((await api("POST", "/newsletter", { email: "direct@example.com" }, undefined, { "x-real-ip": "203.0.113.21" })).status).toBe(429);
   });
 });

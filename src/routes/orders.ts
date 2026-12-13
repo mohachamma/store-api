@@ -1,11 +1,12 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { hit, LIMITS } from "../lib/rate-limit.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LocaleQuery } from "../lib/i18n.js";
 import { optionalUserId } from "../lib/auth.js";
 import { AttributionSchema, cleanAttribution } from "../lib/attribution.js";
 import { getSetting } from "../lib/catalog.js";
 import { AdMatchInput, sendPurchase, trustedClientUa } from "../lib/ad-events.js";
-import { ipKey, trustedClientIp } from "../lib/fingerprint.js";
+import { ipKey, trustedClientIp, limitIp } from "../lib/fingerprint.js";
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
 import { computeQuote, createOrder } from "../lib/orders.js";
 import { syncTracking } from "../lib/tracking.js";
@@ -147,7 +148,10 @@ orderRoutes.openapi(
     request: { body: body(PricingInput) },
     responses: { 200: json(QuoteSchema, "OK"), ...errs },
   }),
-  async (c) => c.json(toQuote(await computeQuote(c.get("db"), c.req.valid("json"))), 200),
+  async (c) => {
+    await hit(c.get("db"), LIMITS.quote(limitIp(c.req.raw.headers)));
+    return c.json(toQuote(await computeQuote(c.get("db"), c.req.valid("json"))), 200);
+  },
 );
 
 orderRoutes.openapi(
@@ -186,6 +190,8 @@ orderRoutes.openapi(
     };
     const again = await replay();
     if (again) return c.json(again, 200);
+    // Per-address limit (the per-phone one in createOrder is easy to dodge with made-up numbers).
+    await hit(db, LIMITS.order(limitIp(c.req.raw.headers)));
     const pay = c.get("payment");
     if (b.paymentMethod === "chargily" && !pay.configured()) throw new ApiError(422, "payment_unavailable", "Card payment is not available right now");
     const customerId = await optionalUserId(c.req.header("authorization"), db);

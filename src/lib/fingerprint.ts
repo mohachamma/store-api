@@ -29,3 +29,19 @@ export function trustedClientIp(headers: { get(name: string): string | undefined
   const ip = (headers.get("x-client-ip") ?? "").trim();
   return /^[0-9a-fA-F:.]{3,45}$/.test(ip) ? ip : null;
 }
+
+/**
+ * The address to count attempts against (rate limits). The storefront's forwarded visitor address when it proves who it is;
+ * a call that proves it comes from the storefront but forwards no address gets no per-visitor limit (it would be the storefront's
+ * own server, shared by every customer). Anyone else calling the API directly is counted by the address Vercel saw: on Vercel
+ * `x-real-ip` is written by the platform itself and cannot be faked by the caller. Off Vercel (tests, local) there is none.
+ */
+export function limitIp(headers: { get(name: string): string | undefined | null }): string | null {
+  const forwarded = trustedClientIp(headers);
+  if (forwarded) return forwarded;
+  const secret = getEnv().STOREFRONT_SECRET;
+  if (secret && headers.get("x-storefront-secret") === secret) return null;
+  if (process.env.VERCEL !== "1") return null;
+  const ip = (headers.get("x-real-ip") ?? "").trim();
+  return /^[0-9a-fA-F:.]{3,45}$/.test(ip) ? ip : null;
+}
