@@ -5,7 +5,7 @@ import { sendPurchase } from "../lib/ad-events.js";
 import { syncTracking } from "../lib/tracking.js";
 import type { AppEnv } from "../lib/types.js";
 
-const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int(), stockAlertsExpired: z.number().int(), rateLimitsCleared: z.number().int() }).openapi("CleanupResult");
+const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int(), stockAlertsExpired: z.number().int(), rateLimitsCleared: z.number().int(), visitorCodesCleared: z.number().int() }).openapi("CleanupResult");
 
 export const cronRoutes = new OpenAPIHono<AppEnv>();
 
@@ -52,6 +52,8 @@ cronRoutes.openapi(
     const alerts = await db.query<{ id: string }>(`delete from public.stock_alerts where notified_at is null and created_at < now() - interval '90 days' returning id`);
     // Abuse counters whose window ended (they hold only one-way hashes).
     const limits = await db.query<{ bucket: string }>(`delete from public.rate_limits where reset_at < now() - interval '1 day' returning bucket`);
-    return c.json({ expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length }, 200);
+    // Daily visitor codes (one-way, change every day) are only needed on their own day.
+    const visitors = await db.query<{ n: number }>(`with d as (delete from public.analytics_visitors where day < (now() at time zone 'Africa/Algiers')::date - 1 returning 1) select count(*)::int as n from d`);
+    return c.json({ expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length, visitorCodesCleared: Number(visitors[0]?.n ?? 0) }, 200);
   },
 );

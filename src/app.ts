@@ -41,13 +41,14 @@ import { newsletterRoutes } from "./routes/newsletter.js";
 import { orderRoutes } from "./routes/orders.js";
 import { shippingRoutes } from "./routes/shipping.js";
 import { adminStockAlertRoutes, stockAlertRoutes } from "./routes/stock-alerts.js";
+import { adminAnalyticsRoutes, analyticsRoutes } from "./routes/analytics.js";
 import { adminReviewRoutes, reviewRoutes } from "./routes/reviews.js";
 
 export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.41.1",
+    version: "0.42.0",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
@@ -105,6 +106,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", paymentRoutes);
   app.route("/", newsletterRoutes);
   app.route("/", stockAlertRoutes);
+  app.route("/", analyticsRoutes);
   app.route("/", reviewRoutes);
   app.route("/", pagesRoutes);
   app.route("/", cronRoutes);
@@ -131,6 +133,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", adminSizeGuideRoutes);
   app.route("/", adminTrackingRoutes);
   app.route("/", adminStockAlertRoutes);
+  app.route("/", adminAnalyticsRoutes);
   app.route("/", adminReviewRoutes);
   app.openAPIRegistry.registerComponent("securitySchemes", "bearerAuth", { type: "http", scheme: "bearer", bearerFormat: "JWT" });
 
