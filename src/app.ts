@@ -5,6 +5,7 @@ import { getEnv } from "./env.js";
 import { lazyDb, type Db } from "./lib/db.js";
 import { errorBody, handleError } from "./lib/errors.js";
 import { perf } from "./lib/perf.js";
+import { Sentry, sentryOn, sentryRequests } from "./lib/sentry.js";
 import { refreshStorefront } from "./lib/storefront-refresh.js";
 import { supabaseAdmins, type AdminDirectory } from "./lib/admins.js";
 import { requireAdmin, requireUser } from "./lib/auth.js";
@@ -46,7 +47,7 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.41.0",
+    version: "0.41.1",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
@@ -67,6 +68,11 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
     },
   });
 
+  // Names each traced request after its route; errors are reported by handleError only (never 4xx).
+  if (sentryOn()) {
+    app.use("*", sentryRequests());
+    app.use("*", Sentry.honoMiddleware(app, { shouldHandleError: () => false }));
+  }
   app.use("*", perf(db));
   app.use("*", async (c, next) => {
     c.set("storage", storage);

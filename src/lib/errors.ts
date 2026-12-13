@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "@hono/zod-openapi";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { reportError } from "./sentry.js";
 
 /** Single error shape returned by every endpoint. */
 export const ErrorSchema = z
@@ -44,8 +45,10 @@ const codeForStatus = (status: number): string =>
   })[status] ?? (status >= 500 ? "internal_error" : "error");
 
 /** Global error handler. Never echoes internal details (or personal data) in 5xx responses. */
-export function handleError(err: Error, c: Context) {
+export async function handleError(err: Error, c: Context) {
   if (err instanceof ApiError) {
+    // An outside service (delivery company, payment) failed or timed out: worth knowing, not a crash.
+    if (err.status >= 500) await reportError(err, { level: err.status === 500 ? "error" : "warning", tags: { code: err.code } });
     return c.json(errorBody(err.code, err.message, err.details), err.status);
   }
   if (err instanceof HTTPException) {
@@ -58,5 +61,6 @@ export function handleError(err: Error, c: Context) {
   if (pg === "23505") return c.json(errorBody("conflict", "This value already exists"), 409);
   if (pg === "23503") return c.json(errorBody("conflict", "This item is linked to other data"), 409);
   console.error("Unhandled error:", err.name, err.message);
+  await reportError(err, { tags: { route: c.req.routePath } });
   return c.json(errorBody("internal_error", "Internal server error"), 500);
 }

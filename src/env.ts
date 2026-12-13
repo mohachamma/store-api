@@ -53,6 +53,10 @@ const EnvSchema = z.object({
   META_CAPI_TOKEN: z.string().min(20).optional(),
   /** TikTok Events API access token (TikTok Ads Manager → Events → your pixel → Settings → Generate access token). Secret. */
   TIKTOK_EVENTS_TOKEN: z.string().min(20).optional(),
+  /** Sentry error monitoring (sentry.io → project store-api → Client Keys). Not secret, but kept in env. Optional. */
+  SENTRY_DSN: z.string().url().optional(),
+  /** Share of requests traced for speed (0–1, default 0.1). */
+  SENTRY_TRACES_SAMPLE_RATE: z.coerce.number().min(0).max(1).optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;
