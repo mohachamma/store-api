@@ -4,7 +4,7 @@ import { ApiError } from "./errors.js";
 import type { AppEnv } from "./types.js";
 
 /** One switch per part of the dashboard. `finance` also shows cost prices; `delete` allows deleting orders and products for good. */
-export const PERMISSIONS = ["orders", "customers", "catalog", "content", "marketing", "finance", "delete", "settings", "team"] as const;
+export const PERMISSIONS = ["orders", "customers", "catalog", "content", "marketing", "analytics", "finance", "delete", "settings", "team"] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 export const ROLES = ["owner", "orders", "catalog", "marketing", "custom"] as const;
 export type Role = (typeof ROLES)[number];
@@ -14,7 +14,7 @@ export const PRESETS: Record<Exclude<Role, "custom">, Permission[]> = {
   owner: [...PERMISSIONS],
   orders: ["orders", "customers"],
   catalog: ["catalog", "content"],
-  marketing: ["content", "marketing"],
+  marketing: ["content", "marketing", "analytics"],
 };
 
 const order = (p: Iterable<Permission>) => PERMISSIONS.filter((k) => new Set(p).has(k));
@@ -64,6 +64,7 @@ const RULES: Rule[] = [
   ["*", /^\/admin\/(slides|home-cards|why-us|newsletter|looks|brands-strip|offers|sale-page|site|women-page|men-page|kids-page|pages)(\/|$)/, any("content")],
   // Marketing & money
   ["*", /^\/admin\/discount-codes(\/|$)/, any("marketing")],
+  ["*", /^\/admin\/analytics(\/|$)/, any("analytics")],
   ["*", /^\/admin\/(profit|profit-settings|expenses|ads)(\/|$)/, any("finance")],
   // Settings + team
   ["*", /^\/admin\/(shipping|delivery|whatsapp-messages|tracking|brand|store-info)(\/|$)/, any("settings")],
