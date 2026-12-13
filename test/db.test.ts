@@ -109,6 +109,14 @@ describe("row level security", () => {
     await expect(as("authenticated", customer, () => db.exec(`update public.customers set admin_note = 'x'`))).rejects.toThrow(/permission denied/);
   });
 
+  it("pins the search_path of every function in public", async () => {
+    const { rows } = await db.query<{ proname: string }>(
+      `select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public' and p.prokind = 'f' and not exists (select 1 from unnest(coalesce(p.proconfig, '{}')) c where c like 'search_path=%')`,
+    );
+    expect(rows).toEqual([]);
+  });
+
   it("keeps the closed state for tables created by later migrations", async () => {
     await db.exec(`create table public.later_table (id int primary key)`);
     expect(await count(`select (has_table_privilege('anon', 'public.later_table', 'select') or has_table_privilege('authenticated', 'public.later_table', 'select'))::int n`)).toBe(0);

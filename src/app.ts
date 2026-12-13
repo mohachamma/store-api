@@ -48,7 +48,7 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.42.1",
+    version: "0.42.2",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;

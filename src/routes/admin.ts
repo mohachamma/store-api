@@ -4,6 +4,7 @@ import type { Db } from "../lib/db.js";
 import { getBrand, getSetting, DEFAULT_SALE, DEFAULT_STRIP } from "../lib/catalog.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { full, I18nSchema, OptionalI18nSchema, toJson } from "../lib/i18n.js";
+import { stripImageMetadata } from "../lib/image-clean.js";
 import { extensionFor, sniffImageType } from "../lib/image-sniff.js";
 import { imageUrl, toStoredPath } from "../lib/media.js";
 import type { AppEnv } from "../lib/types.js";
@@ -337,9 +338,11 @@ adminRoutes.openapi(
     // Trust the file's real content, not the declared type: this also rejects HTML/SVG/scripts renamed as images.
     const type = sniffImageType(bytes);
     if (!type) throw new ApiError(422, "validation_error", "Unsupported image type (use PNG, JPEG, WebP or GIF)");
+    const clean = stripImageMetadata(bytes, type);
+    if (!clean) throw new ApiError(422, "validation_error", "This image file is damaged");
     const d = new Date();
     const path = `uploads/${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, "0")}/${randomUUID()}.${extensionFor(type)}`;
-    await c.get("storage").upload(path, bytes, type);
+    await c.get("storage").upload(path, clean, type);
     return c.json({ url: imageUrl(path) ?? path }, 200);
   },
 );

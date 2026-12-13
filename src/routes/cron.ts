@@ -1,4 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { sameSecret } from "../lib/fingerprint.js";
 import { getEnv } from "../env.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { sendPurchase } from "../lib/ad-events.js";
@@ -19,7 +20,7 @@ cronRoutes.openapi(
   }),
   async (c) => {
     const secret = getEnv().CRON_SECRET;
-    if (!secret || c.req.header("authorization") !== `Bearer ${secret}`) throw new ApiError(401, "unauthorized", "Not allowed");
+    if (!secret || !sameSecret(c.req.header("authorization"), `Bearer ${secret}`)) throw new ApiError(401, "unauthorized", "Not allowed");
     const db = c.get("db");
     const expired = await db.query<{ n: number }>(`select public.expire_pending_orders(14) as n`);
     const events = await db.query<{ id: string }>(`delete from public.admin_events where created_at < now() - interval '60 days' returning id`);

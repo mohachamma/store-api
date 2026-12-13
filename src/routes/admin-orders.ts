@@ -1,4 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { scrubText } from "../lib/sentry.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LocaleQuery, pick, type Locale } from "../lib/i18n.js";
 import { imageUrl } from "../lib/media.js";
@@ -252,7 +253,7 @@ adminOrderRoutes.openapi(
         });
       } catch (e) {
         // Log only the kind of failure, never the parcel (it holds the customer's data).
-        console.error("Delivery company call failed:", (e as Error).name, (e as Error).message);
+        console.error("Delivery company call failed:", (e as Error).name, scrubText((e as Error).message ?? "").slice(0, 200));
         if (e instanceof DeliveryError && e.timedOut)
           throw new ApiError(504, "delivery_timeout", `${provider.name} did not answer in time. Check its dashboard before trying again: the parcel may already be there.`);
         throw new ApiError(502, "delivery_failed", `${provider.name} did not accept the parcel. Check the customer's address or try again.`);
