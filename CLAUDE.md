@@ -67,7 +67,7 @@ Any content shown in the storefront must be editable from the admin dashboard. F
 After every piece of work, update `docs/PROJECT_STATUS.md` (Arabic, for the owner): what was done in plain words, the progress tables, decisions, what the owner must do, next tasks. In the chat reply, explain to the owner in Arabic what you did. The other repos point here; if a session cannot reach this repo, it adds the entry to its own `docs/WORK_LOG.md` and tells the owner.
 
 ## Rules
-- Run `npm run build`, `npm run lint` and the tests before every push; fix all errors.
+- Run `npm run build`, `npm run lint` and the tests before every push; fix all errors. CI (`.github/workflows/`) runs the same checks on every pull request.
 - Small, clear commits on `main` unless the owner asks for branches.
 - Keep `## Progress` and `## API changelog` below up to date.
 
@@ -128,6 +128,8 @@ After every piece of work, update `docs/PROJECT_STATUS.md` (Arabic, for the owne
 - [x] Security re-check (2026-12-13) — store logo / icon must be our own upload (`isOwnImage` in `src/lib/media.ts`; `PUT /admin/brand` → 422 `not_uploaded`, older foreign values are not handed out) because the storefront's server downloads the icon; `Idempotency-Key` is stored as `attemptKey()` = sha256(key + phone) (`src/lib/orders.ts`), so a key only replays an order placed with the same phone and the raw key is never kept.
 
 - [x] Leaked passwords refused (2026-12-14) — `src/lib/pwned.ts` (`PasswordChecker`, `hibpPasswords` = Have I Been Pwned range API with k-anonymity: only 5 characters of the SHA-1 leave the server, `Add-Padding`, 3 s timeout; `refuseLeakedPassword` → 422 `pwned_password`, accepted when the service is down) on `POST /auth/register`, `POST /auth/reset-password`, `POST /admin/admins` (with password) and `PUT /admin/admins/{id}/password`. `createApp({ passwords })`; tests use `noPasswordCheck` (NODE_ENV=test) or their own checker.
+
+- [x] CI (2026-12-14) — GitHub Actions on every pull request to `main` and every push to `main`: `.github/workflows/ci.yml` (lint, tests, build; `npm audit --audit-level=high`; gitleaks secret scan, known test key in `.gitleaksignore`) and `codeql.yml` (CodeQL `security-extended`, also weekly); `.github/dependabot.yml` (npm + actions, weekly, grouped). Read-only tokens, actions pinned to full commit SHAs, Node 26 like Vercel. When adding a step, keep it green locally first.
 
 ## API changelog
 - **0.43.0 (leaked passwords)** `POST /auth/register`, `POST /auth/reset-password`, `POST /admin/admins` (with `password`) and `PUT /admin/admins/{id}/password` → 422 `pwned_password` when the password appears in known data leaks (Have I Been Pwned; only the first 5 characters of its SHA-1 are sent, never the password). When that service does not answer the password is accepted. No shape change. Front-ends: show a message for `pwned_password` ("this password appeared in a leak on another site, choose another one").
