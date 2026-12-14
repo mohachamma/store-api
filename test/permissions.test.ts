@@ -39,7 +39,7 @@ beforeAll(async () => {
   resetEnvCache();
   const t = await createTestDb();
   pg = t.pg;
-  app = createApp({ db: t.db, storage: { upload: async () => {} }, admins: fakeAdmins });
+  app = createApp({ db: t.db, storage: { upload: async () => {} }, admins: fakeAdmins, passwords: { isLeaked: async (p) => p === "leaked-password-1" } });
   owner = await sign(OWNER);
 }, 60_000);
 afterAll(() => pg.close());
@@ -135,6 +135,18 @@ describe("team permissions", () => {
     // The owner can bring them back: the row gets the chosen role again.
     expect((await api(owner, "POST", "/admin/admins", { email: "fired@store.test", role: "orders" })).status).toBe(201);
     expect((await api(old, "GET", "/admin/orders")).status).toBe(200);
+  });
+
+  it("refuses a leaked password when creating a member or setting a new one", async () => {
+    const made = await api(owner, "POST", "/admin/admins", { email: "leaky@store.test", password: "leaked-password-1", role: "orders" });
+    expect(made).toMatchObject({ status: 422, body: { error: { code: "pwned_password" } } });
+    expect([...team.values()].some((u) => u.email === "leaky@store.test")).toBe(false);
+    const ok = await api(owner, "POST", "/admin/admins", { email: "leaky@store.test", password: "fine-password-2026", role: "orders" });
+    expect(ok.status).toBe(201);
+    const again = await api(owner, "PUT", `/admin/admins/${ok.body.id}/password`, { password: "leaked-password-1" });
+    expect(again).toMatchObject({ status: 422, body: { error: { code: "pwned_password" } } });
+    expect(passwords.get(ok.body.id)).toBe("fine-password-2026");
+    expect((await api(owner, "DELETE", `/admin/admins/${ok.body.id}`)).status).toBe(200);
   });
 
   it("the owner creates a member with a password and can reset it; staff cannot reset an owner's", async () => {

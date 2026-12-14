@@ -4,6 +4,7 @@ import { verifyToken } from "../lib/auth.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { limitIp } from "../lib/fingerprint.js";
 import { hit, LIMITS } from "../lib/rate-limit.js";
+import { refuseLeakedPassword } from "../lib/pwned.js";
 import type { AppEnv } from "../lib/types.js";
 
 const LoginBody = z.object({ email: z.string().email().max(200), password: z.string().min(1).max(200) }).openapi("LoginBody");
@@ -82,13 +83,14 @@ authRoutes.openapi(
     responses: {
       200: { description: "Account created", content: { "application/json": { schema: RegisterResult } } },
       409: { description: "Email already registered", content: { "application/json": { schema: ErrorSchema } } },
-      422: { description: "Invalid input", content: { "application/json": { schema: ErrorSchema } } },
+      422: { description: "Invalid input; `pwned_password` when the password appeared in a known data leak", content: { "application/json": { schema: ErrorSchema } } },
       429: { description: "Too many sign-ups from this connection", content: { "application/json": { schema: ErrorSchema } } },
     },
   }),
   async (c) => {
     const { email, password, name, locale } = c.req.valid("json");
     await hit(c.get("db"), LIMITS.register(limitIp(c.req.raw.headers)));
+    await refuseLeakedPassword(c.get("passwords"), password);
     const { SUPABASE_URL, SUPABASE_ANON_KEY, WEB_ORIGIN } = getEnv();
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
     const url = new URL(`${SUPABASE_URL.replace(/\/$/, "")}/auth/v1/signup`);
@@ -212,7 +214,7 @@ authRoutes.openapi(
     responses: {
       200: { description: "Password changed", content: { "application/json": { schema: z.object({ ok: z.literal(true), email: z.string() }).openapi("ResetPasswordResult") } } },
       401: { description: "The link expired or was already used", content: { "application/json": { schema: ErrorSchema } } },
-      422: { description: "Password refused", content: { "application/json": { schema: ErrorSchema } } },
+      422: { description: "Password refused (`weak_password`, or `pwned_password` when it appeared in a known data leak)", content: { "application/json": { schema: ErrorSchema } } },
       429: { description: "Too many attempts", content: { "application/json": { schema: ErrorSchema } } },
     },
   }),
@@ -221,6 +223,7 @@ authRoutes.openapi(
     const env = getEnv();
     if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) throw new ApiError(503, "service_unavailable", "Authentication is not configured");
     await hit(c.get("db"), LIMITS.reset(limitIp(c.req.raw.headers)));
+    await refuseLeakedPassword(c.get("passwords"), password);
     const res = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/auth/v1/user`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${accessToken}` },
