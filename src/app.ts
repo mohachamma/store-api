@@ -8,6 +8,7 @@ import { perf } from "./lib/perf.js";
 import { Sentry, sentryOn, sentryRequests } from "./lib/sentry.js";
 import { refreshStorefront } from "./lib/storefront-refresh.js";
 import { supabaseAdmins, type AdminDirectory } from "./lib/admins.js";
+import { hibpPasswords, noPasswordCheck, type PasswordChecker } from "./lib/pwned.js";
 import { requireAdmin, requireUser } from "./lib/auth.js";
 import { buildProviders } from "./lib/delivery/index.js";
 import { chargily } from "./lib/payments/chargily.js";
@@ -48,18 +49,20 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.42.3",
+    version: "0.43.0",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
 
 /** `deps.db` lets tests inject an in-process database; production connects lazily from DATABASE_URL. */
-export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Record<string, DeliveryProvider>; payment?: PaymentProvider; admins?: AdminDirectory } = {}) {
+export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Record<string, DeliveryProvider>; payment?: PaymentProvider; admins?: AdminDirectory; passwords?: PasswordChecker } = {}) {
   const db = deps.db ?? lazyDb();
   const storage = deps.storage ?? r2Storage;
   const delivery = deps.delivery ?? buildProviders();
   const payment = deps.payment ?? chargily();
   const admins = deps.admins ?? supabaseAdmins();
+  // Leaked-password check (Have I Been Pwned). Tests never reach the internet: they pass their own checker.
+  const passwords = deps.passwords ?? (process.env.NODE_ENV === "test" ? noPasswordCheck : hibpPasswords());
   const app = new OpenAPIHono<AppEnv>({
     // Uniform validation error format for every route.
     defaultHook: (result, c) => {
@@ -80,6 +83,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
     c.set("delivery", delivery);
     c.set("payment", payment);
     c.set("admins", admins);
+    c.set("passwords", passwords);
     await next();
   });
   app.use("*", secureHeaders());

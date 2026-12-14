@@ -2,6 +2,7 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { accessMap, accessOf, normalizeAccess, PERMISSIONS, ROLES, type Access } from "../lib/permissions.js";
 import type { AppEnv } from "../lib/types.js";
+import { refuseLeakedPassword } from "../lib/pwned.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
 const body = <T extends z.ZodTypeAny>(schema: T) => ({ required: true, content: { "application/json": { schema } } });
@@ -63,6 +64,7 @@ adminTeamRoutes.openapi(
     const already = (await admins.list()).find((u) => u.email.toLowerCase() === email);
     if (already) throw new ApiError(409, "already_member", "This person is already in the team");
     const access = normalizeAccess(role, permissions);
+    if (password) await refuseLeakedPassword(c.get("passwords"), password);
     const u = password ? await admins.create(email, password) : await admins.invite(email);
     await c.get("db").query(
       `insert into public.admin_permissions (user_id, role, permissions) values ($1, $2, $3) on conflict (user_id) do update set role = excluded.role, permissions = excluded.permissions`,
@@ -151,6 +153,7 @@ adminTeamRoutes.openapi(
     const db = c.get("db");
     const [target, me] = await Promise.all([accessOf(db, id), accessOf(db, c.get("adminId") ?? "")]);
     if (target.role === "owner" && me.role !== "owner") throw new ApiError(403, "no_permission", "Only an owner can change an owner's password");
+    await refuseLeakedPassword(c.get("passwords"), password);
     await admins.setPassword(id, password);
     return c.json({ ok: true as const }, 200);
   },
