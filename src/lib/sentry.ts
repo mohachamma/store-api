@@ -116,6 +116,21 @@ export function initSentry(overrides: Partial<NodeOptions> = {}): void {
   });
 }
 
+/**
+ * Runs a scheduled job and reports it to the Sentry cron monitor `slug` (in progress, then ok / error),
+ * so a run that is missed, fails or hangs opens an alert. Without Sentry the job just runs.
+ */
+export async function cronCheckIn<T>(slug: string, job: () => Promise<T>): Promise<T> {
+  if (!sentryOn()) return job();
+  try {
+    // The monitor itself (schedule, margins, alerts) is set in Sentry.
+    return await Sentry.withMonitor(slug, job);
+  } finally {
+    // Serverless functions may freeze right after the answer: send the check-ins now.
+    await Sentry.flush(2000).catch(() => false);
+  }
+}
+
 /** True when Sentry is running. */
 export const sentryOn = (): boolean => Sentry.getClient() !== undefined;
 

@@ -17,6 +17,23 @@ describe("app", () => {
     expect(body.databaseConnection).toBe("not_configured"); // no DATABASE_URL in tests
   });
 
+  it("GET /health?strict=1 answers 503 only when the database does not answer", async () => {
+    expect((await createApp().request("/health?strict=1")).status).toBe(200); // no database configured = not a failure
+    const prev = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = "postgres://unused";
+    try {
+      const db = { query: async () => Promise.reject(new Error("down")) };
+      const app = createApp({ db: db as never });
+      expect((await app.request("/health")).status).toBe(200);
+      const res = await app.request("/health?strict=1");
+      expect(res.status).toBe(503);
+      expect((await res.json()).databaseConnection).toBe("unreachable");
+    } finally {
+      if (prev === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prev;
+    }
+  });
+
   it("serves the OpenAPI document", async () => {
     const res = await createApp().request("/openapi.json");
     expect(res.status).toBe(200);

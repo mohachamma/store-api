@@ -16,9 +16,11 @@ const route = createRoute({
   method: "get",
   path: "/health",
   tags: ["System"],
-  summary: "Liveness check",
+  summary: "Liveness check (`strict=1`: 503 when the database does not answer, for outside uptime checks)",
+  request: { query: z.object({ strict: z.enum(["0", "1"]).optional() }) },
   responses: {
     200: { description: "Service is up", content: { "application/json": { schema: HealthSchema } } },
+    503: { description: "strict=1 and the database is unreachable", content: { "application/json": { schema: HealthSchema } } },
   },
 });
 
@@ -32,6 +34,7 @@ export const healthRoutes = new OpenAPIHono<AppEnv>().openapi(route, async (c) =
       databaseConnection = "unreachable";
     }
   }
+  const down = c.req.valid("query").strict === "1" && databaseConnection === "unreachable";
   return c.json(
     {
       status: "ok" as const,
@@ -40,6 +43,6 @@ export const healthRoutes = new OpenAPIHono<AppEnv>().openapi(route, async (c) =
       database: process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY ? ("configured" as const) : ("not_configured" as const),
       databaseConnection,
     },
-    200,
+    down ? 503 : 200,
   );
 });

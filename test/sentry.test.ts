@@ -3,7 +3,7 @@ import * as Sentry from "@sentry/node";
 import { createApp } from "../src/app.js";
 import { resetEnvCache } from "../src/env.js";
 import { ApiError } from "../src/lib/errors.js";
-import { initSentry, scrubEvent, scrubText, stripQuery } from "../src/lib/sentry.js";
+import { cronCheckIn, initSentry, scrubEvent, scrubText, stripQuery } from "../src/lib/sentry.js";
 
 const sent: string[] = [];
 
@@ -80,5 +80,19 @@ describe("sentry spans", () => {
     expect(all).toContain('"type":"span"');
     expect(all).not.toContain("SPAN_SECRET");
     expect(all).toContain("GET /health");
+  });
+});
+
+describe("sentry cron check-ins", () => {
+  it("reports a run in progress then ok, and an error when the job fails", async () => {
+    sent.length = 0;
+    expect(await cronCheckIn("daily-cleanup", async () => 42)).toBe(42);
+    await expect(cronCheckIn("daily-cleanup", async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+    await Sentry.flush(2000);
+    const checkIns = sent.filter((e) => e.includes('"type":"check_in"')).join("\n");
+    expect(checkIns).toContain('"monitor_slug":"daily-cleanup"');
+    expect(checkIns).toContain('"status":"in_progress"');
+    expect(checkIns).toContain('"status":"ok"');
+    expect(checkIns).toContain('"status":"error"');
   });
 });

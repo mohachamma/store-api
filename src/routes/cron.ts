@@ -1,9 +1,11 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import type { Context } from "hono";
 import { sameSecret } from "../lib/fingerprint.js";
 import { getEnv } from "../env.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { sendPurchase } from "../lib/ad-events.js";
 import { syncTracking } from "../lib/tracking.js";
+import { cronCheckIn } from "../lib/sentry.js";
 import type { AppEnv } from "../lib/types.js";
 
 const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int(), stockAlertsExpired: z.number().int(), rateLimitsCleared: z.number().int(), visitorCodesCleared: z.number().int() }).openapi("CleanupResult");
@@ -21,40 +23,46 @@ cronRoutes.openapi(
   async (c) => {
     const secret = getEnv().CRON_SECRET;
     if (!secret || !sameSecret(c.req.header("authorization"), `Bearer ${secret}`)) throw new ApiError(401, "unauthorized", "Not allowed");
-    const db = c.get("db");
-    const expired = await db.query<{ n: number }>(`select public.expire_pending_orders(14) as n`);
-    const events = await db.query<{ id: string }>(`delete from public.admin_events where created_at < now() - interval '60 days' returning id`);
-    // Connection fingerprints are only a short-term hint (several numbers from one connection in a day): erase them after 90 days.
-    const ips = await db.query<{ id: string }>(`update public.orders set ip_key = null where ip_key is not null and created_at < now() - interval '90 days' returning id`);
-    // Refresh the status of parcels still on the road (at most 100 per run, one company call each).
-    const open = await db.query<{ id: string; status: string; delivery_company: string; tracking_number: string }>(
-      `select id, status, delivery_company, tracking_number from public.orders where status in ('confirmed', 'shipped') and tracking_number is not null and delivery_company is not null and delivery_company <> 'manual' order by updated_at limit 100`,
-    );
-    let updated = 0;
-    for (const o of open) {
-      try {
-        // Saves the company's status and moves the order (shipped / delivered / returned) when the company says so.
-        if (await syncTracking(db, c.get("delivery"), o)) updated++;
-      } catch {
-        // One failing parcel must not stop the others.
-      }
-    }
-    // Ad platforms: send again the purchases that failed (the platforms accept events up to 7 days old), then erase the
-    // match data of orders older than 30 days (sent or not).
-    const retry = await db.query<{ id: string }>(
-      `select id from public.orders where ad_match is not null and ad_events is not null and status <> 'cancelled'
-          and (ad_events->'meta'->>'status' = 'failed' or ad_events->'tiktok'->>'status' = 'failed')
-          and coalesce((ad_events->'meta'->>'tries')::int, 0) < 5 and coalesce((ad_events->'tiktok'->>'tries')::int, 0) < 5
-          and created_at > now() - interval '7 days' order by created_at limit 50`,
-    );
-    for (const o of retry) await sendPurchase(db, o.id, "retry");
-    const erased = await db.query<{ id: string }>(`update public.orders set ad_match = null where ad_match is not null and created_at < now() - interval '30 days' returning id`);
-    // Back-in-stock requests nobody answered within 90 days: the phone number goes away with them.
-    const alerts = await db.query<{ id: string }>(`delete from public.stock_alerts where notified_at is null and created_at < now() - interval '90 days' returning id`);
-    // Abuse counters whose window ended (they hold only one-way hashes).
-    const limits = await db.query<{ bucket: string }>(`delete from public.rate_limits where reset_at < now() - interval '1 day' returning bucket`);
-    // Daily visitor codes (one-way, change every day) are only needed on their own day.
-    const visitors = await db.query<{ n: number }>(`with d as (delete from public.analytics_visitors where day < (now() at time zone 'Africa/Algiers')::date - 1 returning 1) select count(*)::int as n from d`);
-    return c.json({ expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length, visitorCodesCleared: Number(visitors[0]?.n ?? 0) }, 200);
+    // Sentry cron monitor "daily-cleanup": a missed or failed run opens an alert.
+    const result = await cronCheckIn("daily-cleanup", () => cleanup(c));
+    return c.json(result, 200);
   },
 );
+
+async function cleanup(c: Context<AppEnv>): Promise<z.infer<typeof Result>> {
+  const db = c.get("db");
+  const expired = await db.query<{ n: number }>(`select public.expire_pending_orders(14) as n`);
+  const events = await db.query<{ id: string }>(`delete from public.admin_events where created_at < now() - interval '60 days' returning id`);
+  // Connection fingerprints are only a short-term hint (several numbers from one connection in a day): erase them after 90 days.
+  const ips = await db.query<{ id: string }>(`update public.orders set ip_key = null where ip_key is not null and created_at < now() - interval '90 days' returning id`);
+  // Refresh the status of parcels still on the road (at most 100 per run, one company call each).
+  const open = await db.query<{ id: string; status: string; delivery_company: string; tracking_number: string }>(
+    `select id, status, delivery_company, tracking_number from public.orders where status in ('confirmed', 'shipped') and tracking_number is not null and delivery_company is not null and delivery_company <> 'manual' order by updated_at limit 100`,
+  );
+  let updated = 0;
+  for (const o of open) {
+    try {
+      // Saves the company's status and moves the order (shipped / delivered / returned) when the company says so.
+      if (await syncTracking(db, c.get("delivery"), o)) updated++;
+    } catch {
+      // One failing parcel must not stop the others.
+    }
+  }
+  // Ad platforms: send again the purchases that failed (the platforms accept events up to 7 days old), then erase the
+  // match data of orders older than 30 days (sent or not).
+  const retry = await db.query<{ id: string }>(
+    `select id from public.orders where ad_match is not null and ad_events is not null and status <> 'cancelled'
+        and (ad_events->'meta'->>'status' = 'failed' or ad_events->'tiktok'->>'status' = 'failed')
+        and coalesce((ad_events->'meta'->>'tries')::int, 0) < 5 and coalesce((ad_events->'tiktok'->>'tries')::int, 0) < 5
+        and created_at > now() - interval '7 days' order by created_at limit 50`,
+  );
+  for (const o of retry) await sendPurchase(db, o.id, "retry");
+  const erased = await db.query<{ id: string }>(`update public.orders set ad_match = null where ad_match is not null and created_at < now() - interval '30 days' returning id`);
+  // Back-in-stock requests nobody answered within 90 days: the phone number goes away with them.
+  const alerts = await db.query<{ id: string }>(`delete from public.stock_alerts where notified_at is null and created_at < now() - interval '90 days' returning id`);
+  // Abuse counters whose window ended (they hold only one-way hashes).
+  const limits = await db.query<{ bucket: string }>(`delete from public.rate_limits where reset_at < now() - interval '1 day' returning bucket`);
+  // Daily visitor codes (one-way, change every day) are only needed on their own day.
+  const visitors = await db.query<{ n: number }>(`with d as (delete from public.analytics_visitors where day < (now() at time zone 'Africa/Algiers')::date - 1 returning 1) select count(*)::int as n from d`);
+  return { expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length, visitorCodesCleared: Number(visitors[0]?.n ?? 0) };
+}
