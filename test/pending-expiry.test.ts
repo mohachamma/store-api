@@ -1,3 +1,4 @@
+import { SignJWT } from "jose";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { resetEnvCache } from "../src/env.js";
@@ -5,6 +6,8 @@ import { createTestDb } from "./helpers/db.js";
 import { PENDING_ORDER_HOURS, resetExpiryClock } from "../src/lib/pending-orders.js";
 
 let app: ReturnType<typeof createApp>;
+let adminToken: string;
+const SECRET = "test-secret-test-secret-test-secret-123";
 let pg: Awaited<ReturnType<typeof createTestDb>>["pg"];
 
 const variant = async (sku: string) => (await pg.query<{ id: string; stock: number }>(`select id, stock from product_variants where sku = $1`, [sku])).rows[0]!;
@@ -26,12 +29,18 @@ async function place(sku: string) {
 }
 
 beforeAll(async () => {
+  process.env.SUPABASE_JWT_SECRET = SECRET;
   process.env.R2_PUBLIC_URL = "https://img.example.com";
   resetEnvCache();
   const t = await createTestDb();
   pg = t.pg;
   app = createApp({ db: t.db, storage: { upload: async () => {} } });
+  adminToken = await new SignJWT({ app_metadata: { role: "admin" } }).setProtectedHeader({ alg: "HS256" }).setSubject("00000000-0000-0000-0000-0000000000aa").setExpirationTime("1h").sign(new TextEncoder().encode(SECRET));
 }, 60_000);
+async function admin(method: string, path: string, json?: unknown) {
+  const res = await app.request(path, { method, headers: { authorization: `Bearer ${adminToken}`, ...(json ? { "content-type": "application/json" } : {}) }, body: json ? JSON.stringify(json) : undefined });
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
 afterAll(() => pg.close());
 beforeEach(() => resetExpiryClock());
 
@@ -91,5 +100,34 @@ describe("pending orders are released after 12 hours", () => {
     resetExpiryClock();
     await app.request(`/catalog/products/${await slugOf("HEAVY-TEE-BLACK-M")}`);
     expect(await statusOf(n)).toBe("cancelled");
+  });
+});
+
+describe("the owner chooses the delay in the dashboard", () => {
+  it("defaults to 12 hours, accepts 1 hour to 30 days, refuses the rest", async () => {
+    expect((await admin("GET", "/admin/order-settings")).body).toEqual({ pendingHours: 12 });
+    expect((await admin("PUT", "/admin/order-settings", { pendingHours: 0 })).status).toBe(422);
+    expect((await admin("PUT", "/admin/order-settings", { pendingHours: 721 })).status).toBe(422);
+    expect((await admin("PUT", "/admin/order-settings", { pendingHours: 1.5 })).status).toBe(422);
+    expect((await admin("PUT", "/admin/order-settings", { pendingHours: 48 })).body).toEqual({ pendingHours: 48 });
+    expect((await admin("GET", "/admin/order-settings")).body).toEqual({ pendingHours: 48 });
+  });
+
+  it("uses the new delay at once and shows when each pending order will be cancelled", async () => {
+    await admin("PUT", "/admin/order-settings", { pendingHours: 48 });
+    const n = await place("HEAVY-TEE-BLACK-L");
+    await age(n, 30);
+    resetExpiryClock();
+    await app.request(`/catalog/products/${await slugOf("HEAVY-TEE-BLACK-L")}`);
+    expect(await statusOf(n)).toBe("pending"); // 30 h < 48 h
+    const id = (await pg.query<{ id: string }>(`select id from orders where order_number = $1`, [n])).rows[0]!.id;
+    const d = await admin("GET", `/admin/orders/${id}`);
+    const created = new Date((await pg.query<{ created_at: Date }>(`select created_at from orders where id = $1`, [id])).rows[0]!.created_at).getTime();
+    expect(new Date(String(d.body.autoCancelAt)).getTime()).toBe(created + 48 * 3_600_000);
+    // shorter delay: the 30-hour-old order goes at once
+    expect((await admin("PUT", "/admin/order-settings", { pendingHours: 24 })).status).toBe(200);
+    expect(await statusOf(n)).toBe("cancelled");
+    expect((await admin("GET", `/admin/orders/${id}`)).body.autoCancelAt).toBeNull();
+    await admin("PUT", "/admin/order-settings", { pendingHours: 12 });
   });
 });

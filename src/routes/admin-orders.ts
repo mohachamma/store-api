@@ -18,7 +18,7 @@ const adEventsOut = (pending: boolean, e: AdEvents | null) => {
 import { toWhatsappNumber } from "../lib/orders.js";
 import { loadMessages, orderPageUrl, render, waLink } from "../lib/whatsapp.js";
 import { getEnv } from "../env.js";
-import { releaseExpiredOrders } from "../lib/pending-orders.js";
+import { MAX_PENDING_HOURS, MIN_PENDING_HOURS, pendingHours, releaseExpiredOrders, resetExpiryClock } from "../lib/pending-orders.js";
 import type { AppEnv } from "../lib/types.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
@@ -83,6 +83,7 @@ const OrderDetail = OrderRow.extend({
     meta: z.object({ status: z.enum(["sent", "failed"]), at: z.string(), error: z.string().nullable() }).nullable(),
     tiktok: z.object({ status: z.enum(["sent", "failed"]), at: z.string(), error: z.string().nullable() }).nullable(),
   }).nullable(),
+  autoCancelAt: z.string().nullable().openapi({ description: "When this pending order will be cancelled by itself if nobody confirms it (created + the delay in /admin/order-settings); null when it is not pending or already paid by card" }),
   whatsappTrackingUrl: z.string().nullable().openapi({ description: "Only in the answer to 'confirm': a WhatsApp link with the tracking number and page already typed for the customer (his phone is erased right after, so this is the only chance)" }),
 }).openapi("AdminOrderDetail");
 
@@ -181,6 +182,7 @@ async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id
   return {
     ...rowOut(r, locale),
     subtotal: Number(r.subtotal), shippingFee: Number(r.shipping_fee), discountTotal: Number(r.discount_total), lookDiscount: Number(r.look_discount), adEvents: adEventsOut(r.ad_match === true, r.ad_events), looks: (r.look_bundles ?? []).map((b) => ({ name: b.name ?? null, percent: Number(b.percent), sets: Number(b.sets), amount: Number(b.amount) })), discountCode: r.code,
+    autoCancelAt: r.status === "pending" && r.payment_status !== "paid" ? new Date(new Date(String(iso(r.created_at))).getTime() + (await pendingHours(db)) * 3_600_000).toISOString() : null,
     deliveryCompany: r.delivery_company, deliveryStatus: r.delivery_status, carrierTrackingUrl: await carrierTrackingUrl(db, r.delivery_company, r.tracking_number), confirmedAt: iso(r.confirmed_at),
     items: items.map((i) => ({ id: i.id, name: i.product_name, size: i.size, color: i.color, unitPrice: Number(i.unit_price), quantity: Number(i.quantity), lineTotal: Number(i.line_total) })),
     customer: pending
@@ -522,5 +524,34 @@ adminOrderRoutes.openapi(
   async (c) => {
     await c.get("db").query(`update public.admin_events set read_at = now() where read_at is null`);
     return c.json({ ok: true as const }, 200);
+  },
+);
+
+const OrderSettings = z.object({
+  pendingHours: z.number().int().min(MIN_PENDING_HOURS).max(MAX_PENDING_HOURS).openapi({ description: "A pending order not confirmed (or cancelled) within this many hours is cancelled by itself: stock back, personal data erased. Paid card orders are never cancelled this way." }),
+}).openapi("OrderSettings");
+
+adminOrderRoutes.openapi(
+  createRoute({ method: "get", path: "/admin/order-settings", tags: ["Admin"], security, summary: "How long a pending order waits before it is cancelled by itself", responses: { 200: json(OrderSettings, "OK"), ...errors } }),
+  async (c) => c.json({ pendingHours: await pendingHours(c.get("db")) }, 200),
+);
+
+adminOrderRoutes.openapi(
+  createRoute({
+    method: "put", path: "/admin/order-settings", tags: ["Admin"], security,
+    summary: "Change the delay (1 hour to 30 days); orders already older than the new delay are cancelled at once",
+    request: { body: body(OrderSettings) },
+    responses: { 200: json(OrderSettings, "Saved"), ...errors },
+  }),
+  async (c) => {
+    const v = c.req.valid("json");
+    const db = c.get("db");
+    await db.query(
+      `insert into public.site_settings (key, value) values ('pending_orders', $1::jsonb) on conflict (key) do update set value = excluded.value`,
+      [JSON.stringify({ hours: v.pendingHours })],
+    );
+    resetExpiryClock();
+    await releaseExpiredOrders(db);
+    return c.json({ pendingHours: v.pendingHours }, 200);
   },
 );

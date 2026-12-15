@@ -1,15 +1,25 @@
 import type { Query } from "./db.js";
 
-/** A pending order the owner did not confirm (or cancel) within this many hours is cancelled and its pieces go back to stock. */
+/** Default: a pending order the owner did not confirm (or cancel) within this many hours is cancelled and its pieces go back to stock. */
 export const PENDING_ORDER_HOURS = 12;
+/** The owner can choose between 1 hour and 30 days (never "off": the customer's personal data must not stay forever). */
+export const MIN_PENDING_HOURS = 1;
+export const MAX_PENDING_HOURS = 720;
 
 /** Lazy runs happen at most this often per server instance (the daily cron runs it too). */
 const EVERY_MS = 5 * 60_000;
 let lastRun = 0;
 
-/** Cancels pending orders older than PENDING_ORDER_HOURS (paid card orders excepted). Returns how many were cancelled. */
+/** The delay chosen in the dashboard (site_settings.pending_orders.hours), else the default. */
+export async function pendingHours(db: Query): Promise<number> {
+  const r = await db.query<{ value: { hours?: unknown } }>(`select value from public.site_settings where key = 'pending_orders'`);
+  const h = Number(r[0]?.value?.hours);
+  return Number.isInteger(h) && h >= MIN_PENDING_HOURS && h <= MAX_PENDING_HOURS ? h : PENDING_ORDER_HOURS;
+}
+
+/** Cancels pending orders older than the chosen delay (paid card orders excepted). Returns how many were cancelled. */
 export async function expirePendingOrders(db: Query): Promise<number> {
-  const r = await db.query<{ n: number }>(`select public.expire_pending_orders_after($1) as n`, [PENDING_ORDER_HOURS]);
+  const r = await db.query<{ n: number }>(`select public.expire_pending_orders_after($1) as n`, [await pendingHours(db)]);
   return Number(r[0]?.n ?? 0);
 }
 
@@ -27,7 +37,7 @@ export async function releaseExpiredOrders(db: Query, now = Date.now()): Promise
   }
 }
 
-/** Tests only: forget the last run. */
+/** Forget the last run (after the owner changes the delay, and in tests). */
 export function resetExpiryClock(): void {
   lastRun = 0;
 }

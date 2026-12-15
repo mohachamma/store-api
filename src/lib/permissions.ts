@@ -67,7 +67,7 @@ const RULES: Rule[] = [
   ["*", /^\/admin\/analytics(\/|$)/, any("analytics")],
   ["*", /^\/admin\/(profit|profit-settings|expenses|ads)(\/|$)/, any("finance")],
   // Settings + team
-  ["*", /^\/admin\/(shipping|delivery|whatsapp-messages|tracking|brand|store-info)(\/|$)/, any("settings")],
+  ["*", /^\/admin\/(shipping|delivery|whatsapp-messages|tracking|brand|store-info|order-settings)(\/|$)/, any("settings")],
   ["*", /^\/admin\/admins(\/|$)/, any("team")],
 ];
 
