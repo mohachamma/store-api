@@ -158,11 +158,11 @@ adminOrderRoutes.openapi(
 
 async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id: string, locale: Locale, whatsappTrackingUrl: string | null = null) {
   const db = c.get("db");
-  const r = (await db.query<Row & { order_locale: Locale; subtotal: number; shipping_fee: number; discount_total: number; look_discount: number; ad_match: unknown; ad_events: AdEvents | null; look_bundles: { name: string | null; percent: number; sets: number; amount: number }[] | null; code: string | null; delivery_company: string | null; delivery_status: string | null; confirmed_at: unknown; address: string | null; commune_ar: string | null; commune_fr: string | null; daira_ar: string | null; daira_fr: string | null }>(
+  const r = (await db.query<Row & { public_token: string; order_locale: Locale; subtotal: number; shipping_fee: number; discount_total: number; look_discount: number; ad_match: unknown; ad_events: AdEvents | null; look_bundles: { name: string | null; percent: number; sets: number; amount: number }[] | null; code: string | null; delivery_company: string | null; delivery_status: string | null; confirmed_at: unknown; address: string | null; commune_ar: string | null; commune_fr: string | null; daira_ar: string | null; daira_fr: string | null }>(
     `select o.id, o.order_number, o.status, o.payment_method, o.payment_status, o.delivery_type, o.wilaya_code, w.name_ar, w.name_fr, o.total,
             (select coalesce(sum(i.quantity), 0)::int from public.order_items i where i.order_id = o.id) as item_count,
             o.tracking_number, o.created_at, o.customer_name, o.customer_phone, o.ad_source, o.ad_medium, o.ad_campaign, o.ad_content, o.phone_key, o.subtotal, o.shipping_fee, o.discount_total, o.look_discount, o.look_bundles, (o.ad_match is not null) as ad_match, o.ad_events, d.code,
-            o.locale as order_locale, o.delivery_company, o.delivery_status, o.confirmed_at, o.address, cm.name_ar as commune_ar, cm.name_fr as commune_fr, cm.daira_ar, cm.daira_fr
+            o.public_token, o.locale as order_locale, o.delivery_company, o.delivery_status, o.confirmed_at, o.address, cm.name_ar as commune_ar, cm.name_fr as commune_fr, cm.daira_ar, cm.daira_fr
        from public.orders o join public.wilayas w on w.code = o.wilaya_code
        left join public.discount_codes d on d.id = o.discount_code_id
        left join public.communes cm on cm.id = o.commune_id
@@ -175,7 +175,7 @@ async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id
     [id],
   );
   const pending = r.status === "pending" && r.customer_phone;
-  const ask = pending ? render((await loadMessages(db)).ask[r.order_locale], { name: r.customer_name, number: r.order_number, total: `${Number(r.total)} ${r.order_locale === "ar" ? "دج" : "DA"}` }) : "";
+  const ask = pending ? render((await loadMessages(db)).ask[r.order_locale], { name: r.customer_name, number: r.order_number, link: orderPageUrl(getEnv().WEB_ORIGIN[0], r.order_locale, Number(r.order_number), r.public_token), total: `${Number(r.total)} ${r.order_locale === "ar" ? "دج" : "DA"}` }) : "";
   return {
     ...rowOut(r, locale),
     subtotal: Number(r.subtotal), shippingFee: Number(r.shipping_fee), discountTotal: Number(r.discount_total), lookDiscount: Number(r.look_discount), adEvents: adEventsOut(r.ad_match === true, r.ad_events), looks: (r.look_bundles ?? []).map((b) => ({ name: b.name ?? null, percent: Number(b.percent), sets: Number(b.sets), amount: Number(b.amount) })), discountCode: r.code,

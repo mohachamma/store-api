@@ -16,9 +16,9 @@ export type Messages = Record<MessageKey, Record<Locale, string>>;
  */
 export const DEFAULT_MESSAGES: Messages = {
   ask: {
-    ar: "مرحباً {name} 👋\nاستلمنا طلبك رقم #{number} بقيمة {total}.\nهل تؤكد الطلب؟ أجبنا بـ «نعم» ليتم شحنه إليك.",
-    fr: "Bonjour {name} 👋\nNous avons bien reçu votre commande n°{number} d'un montant de {total}.\nConfirmez-vous la commande ? Répondez « oui » pour que nous l'expédiions.",
-    en: "Hello {name} 👋\nWe received your order #{number} for {total}.\nDo you confirm it? Reply \"yes\" and we will ship it.",
+    ar: "مرحباً {name} 👋\nاستلمنا طلبك رقم #{number} بقيمة {total}.\nهل تؤكد الطلب؟ أجبنا بـ «نعم» ليتم شحنه إليك.\nتابع طلبك من هنا: {link}",
+    fr: "Bonjour {name} 👋\nNous avons bien reçu votre commande n°{number} d'un montant de {total}.\nConfirmez-vous la commande ? Répondez « oui » pour que nous l'expédiions.\nSuivez-la ici : {link}",
+    en: "Hello {name} 👋\nWe received your order #{number} for {total}.\nDo you confirm it? Reply \"yes\" and we will ship it.\nFollow it here: {link}",
   },
   confirm: {
     ar: "مرحباً، أؤكد طلبي رقم #{number} ✅",

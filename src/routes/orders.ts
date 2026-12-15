@@ -6,9 +6,9 @@ import { optionalUserId } from "../lib/auth.js";
 import { AttributionSchema, cleanAttribution } from "../lib/attribution.js";
 import { getSetting } from "../lib/catalog.js";
 import { AdMatchInput, sendPurchase, trustedClientUa } from "../lib/ad-events.js";
-import { ipKey, trustedClientIp, limitIp } from "../lib/fingerprint.js";
+import { ipKey, phoneKey, trustedClientIp, limitIp } from "../lib/fingerprint.js";
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
-import { attemptKey, computeQuote, createOrder } from "../lib/orders.js";
+import { attemptKey, computeQuote, createOrder, normalizePhone } from "../lib/orders.js";
 import { syncTracking } from "../lib/tracking.js";
 import { loadMessages, render, waLink } from "../lib/whatsapp.js";
 import type { AppEnv } from "../lib/types.js";
@@ -233,6 +233,41 @@ orderRoutes.openapi(
       { orderNumber: r.orderNumber, token: r.token, status: "pending" as const, paymentMethod: b.paymentMethod, checkoutUrl, subtotal: r.quote.subtotal, shippingFee: r.quote.shippingFee, discountTotal: r.quote.discountTotal, total: r.quote.total },
       200,
     );
+  },
+);
+
+orderRoutes.openapi(
+  createRoute({
+    method: "post",
+    path: "/orders/lookup",
+    tags: ["Orders"],
+    summary: "Find one's own order by order number + the phone used at checkout (for guests who lost the link). Returns the secret token of the order page.",
+    request: { body: body(z.object({ orderNumber: z.number().int().positive(), phone: z.string().trim().min(6).max(20) })) },
+    responses: {
+      200: json(z.object({ orderNumber: z.number().int(), token: z.string().uuid() }).openapi("OrderLookup"), "Found"),
+      404: json(ErrorSchema, "No order with this number and phone"),
+      422: json(ErrorSchema, "Invalid phone"),
+      429: json(ErrorSchema, "Too many attempts"),
+    },
+  }),
+  async (c) => {
+    const { orderNumber, phone: raw } = c.req.valid("json");
+    const db = c.get("db");
+    await hit(db, LIMITS.lookup(orderNumber, limitIp(c.req.raw.headers)));
+    const phone = normalizePhone(raw);
+    if (!phone) throw new ApiError(422, "invalid_phone", "Invalid phone number");
+    // The phone itself is erased once the order is confirmed; its one-way fingerprint stays, so both are checked.
+    const key = phoneKey(phone);
+    const o = (
+      await db.query<{ public_token: string }>(
+        `select public_token from public.orders
+          where order_number = $1 and ((phone_key is not null and phone_key = $2) or (customer_phone is not null and customer_phone = $3))`,
+        [orderNumber, key, phone],
+      )
+    )[0];
+    // Same answer whether the number does not exist or the phone does not match.
+    if (!o) throw new ApiError(404, "order_not_found", "No order with this number and phone");
+    return c.json({ orderNumber, token: o.public_token }, 200);
   },
 );
 
