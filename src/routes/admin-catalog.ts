@@ -7,6 +7,7 @@ import { moveRow } from "../lib/reorder.js";
 import { slugify, slugSource, uniqueSlug } from "../lib/slug.js";
 import type { AppEnv } from "../lib/types.js";
 import { AUDIENCES, type Audience } from "../lib/audience.js";
+import { cleanCode, storeEan13 } from "../lib/barcodes.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
 const body = <T extends z.ZodTypeAny>(schema: T) => ({ required: true, content: { "application/json": { schema } } });
@@ -256,6 +257,8 @@ const VariantInput = z
     /** Exact color of the round swatch, "#rrggbb" (null = guessed from the color name when possible). */
     colorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/, "Use a color like #c9ad82").nullable().default(null),
     sku: z.string().trim().max(40).nullable().default(null),
+    /** Code on the label (EAN-13, UPC, Code 128…: 4–32 of 0-9 A-Z . _ -). Null = none; omitted = unchanged (new variants: none). */
+    barcode: z.string().trim().max(40).nullable().optional(),
     stock: z.number().int().min(0).max(100000),
     price: z.number().int().min(1).max(10_000_000),
     compareAtPrice: z.number().int().min(1).max(10_000_000).nullable().default(null),
@@ -308,7 +311,7 @@ const ProductDetail = z
     /** Own size guide (null = the category's). */
     sizeGuideId: z.string().uuid().nullable(),
     images: z.array(z.object({ url: z.string(), color: z.string().nullable() })),
-    variants: z.array(z.object({ id: z.string().uuid(), size: z.string(), color: z.string(), colorHex: z.string().nullable(), sku: z.string().nullable(), stock: z.number().int(), price: z.number().int(), compareAtPrice: z.number().int().nullable(), costPrice: z.number().int().nullable() })),
+    variants: z.array(z.object({ id: z.string().uuid(), size: z.string(), color: z.string(), colorHex: z.string().nullable(), sku: z.string().nullable(), barcode: z.string().nullable(), stock: z.number().int(), price: z.number().int(), compareAtPrice: z.number().int().nullable(), costPrice: z.number().int().nullable() })),
   })
   .openapi("AdminProduct");
 
@@ -338,14 +341,14 @@ async function loadProduct(q: import("../lib/db.js").Query, id: string, costs = 
   if (!p) throw new ApiError(404, "not_found", "Product not found");
   const [images, variants] = await Promise.all([
     q.query<{ path: string; color: string | null }>(`select path, color from public.product_images where product_id = $1 order by sort_order, id`, [id]),
-    q.query<{ id: string; size: string; color: string; color_hex: string | null; sku: string | null; stock: number; price: number; compare_at_price: number | null; cost_price: number | null }>(
-      `select v.id, v.size, v.color, v.color_hex, v.sku, v.stock, v.price, v.compare_at_price, v.cost_price from public.product_variants v where v.product_id = $1
+    q.query<{ id: string; size: string; color: string; color_hex: string | null; sku: string | null; barcode: string | null; stock: number; price: number; compare_at_price: number | null; cost_price: number | null }>(
+      `select v.id, v.size, v.color, v.color_hex, v.sku, v.barcode, v.stock, v.price, v.compare_at_price, v.cost_price from public.product_variants v where v.product_id = $1
         order by coalesce(array_position(array['XXS','XS','S','M','L','XL','XXL','XXXL'], v.size), 100), v.size, v.color`, [id]),
   ]);
   return {
     id: p.id, slug: p.slug, name: full(p.name), description: full(p.description), categoryId: p.category_id, brandId: p.brand_id, isPublished: p.is_published, isNew: p.is_new, audience: p.audience, sizeGuideId: p.size_guide_id,
     images: images.map((i) => ({ url: imageUrl(i.path) ?? "", color: i.color })),
-    variants: variants.map((v) => ({ id: v.id, size: v.size, color: v.color, colorHex: v.color_hex, sku: v.sku, stock: Number(v.stock), price: Number(v.price), compareAtPrice: v.compare_at_price ? Number(v.compare_at_price) : null, costPrice: !costs || v.cost_price === null ? null : Number(v.cost_price) })),
+    variants: variants.map((v) => ({ id: v.id, size: v.size, color: v.color, colorHex: v.color_hex, sku: v.sku, barcode: v.barcode, stock: Number(v.stock), price: Number(v.price), compareAtPrice: v.compare_at_price ? Number(v.compare_at_price) : null, costPrice: !costs || v.cost_price === null ? null : Number(v.cost_price) })),
   };
 }
 
@@ -381,12 +384,24 @@ async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: 
     const owned = new Set(existing.map((e) => e.id));
     if (keep.some((k) => !owned.has(k))) throw new ApiError(422, "unknown_variant", "A variant does not belong to this product");
     await q.query(`delete from public.product_variants where product_id = $1 and not (id = any($2::uuid[]))`, [productId, keep]);
-    for (const v of b.variants) {
+    // Barcodes: checked first so a clash gives a clear answer (and nothing is half-saved).
+    const codes = b.variants.map((v) => (v.barcode === undefined ? undefined : v.barcode === null || v.barcode.trim() === "" ? null : cleanCode(v.barcode) ?? "!"));
+    if (codes.includes("!")) throw new ApiError(422, "invalid_barcode", "A barcode is 4 to 32 letters, digits, dots, dashes or underscores");
+    const given = codes.filter((x): x is string => typeof x === "string");
+    if (new Set(given).size !== given.length) throw new ApiError(409, "barcode_taken", "The same barcode is used twice");
+    if (given.length) {
+      const taken = await q.query<{ barcode: string }>(`select barcode from public.product_variants where barcode = any($1::text[]) and product_id <> $2`, [given, productId]);
+      if (taken.length) throw new ApiError(409, "barcode_taken", "This barcode already belongs to another product", { barcode: taken[0]!.barcode });
+      // Codes moving between variants of this product: free them first.
+      await q.query(`update public.product_variants set barcode = null where product_id = $1 and barcode = any($2::text[])`, [productId, given]);
+    }
+    for (const [i, v] of b.variants.entries()) {
       const sku = v.sku?.trim() ? v.sku.trim().toUpperCase() : null;
+      const code = codes[i];
       if (v.id) {
-        await q.query(`update public.product_variants set size = $2, color = $3, sku = $4, stock = $5, price = $6, compare_at_price = $7, color_hex = $8, cost_price = case when $10::boolean then $9::integer else cost_price end where id = $1`, [v.id, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, v.costPrice, costs]);
+        await q.query(`update public.product_variants set size = $2, color = $3, sku = $4, stock = $5, price = $6, compare_at_price = $7, color_hex = $8, cost_price = case when $10::boolean then $9::integer else cost_price end, barcode = case when $11::boolean then $12::text else barcode end where id = $1`, [v.id, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, v.costPrice, costs, code !== undefined, code ?? null]);
       } else {
-        await q.query(`insert into public.product_variants (product_id, size, color, sku, stock, price, compare_at_price, color_hex, cost_price) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [productId, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, costs ? v.costPrice : null]);
+        await q.query(`insert into public.product_variants (product_id, size, color, sku, stock, price, compare_at_price, color_hex, cost_price, barcode) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [productId, v.size, v.color, sku, v.stock, v.price, v.compareAtPrice, v.colorHex?.toLowerCase() ?? null, costs ? v.costPrice : null, code ?? null]);
       }
     }
     return productId;
@@ -487,13 +502,13 @@ adminCatalogRoutes.openapi(
 // Inventory: prices and stock for many variants at once
 // ---------------------------------------------------------------------------
 const VariantRow = z
-  .object({ variantId: z.string().uuid(), productId: z.string().uuid(), productName: z.string(), image: z.string().nullable(), size: z.string(), color: z.string(), stock: z.number().int(), price: z.number().int(), compareAtPrice: z.number().int().nullable(), costPrice: z.number().int().nullable() })
+  .object({ variantId: z.string().uuid(), productId: z.string().uuid(), productName: z.string(), image: z.string().nullable(), size: z.string(), color: z.string(), barcode: z.string().nullable(), sku: z.string().nullable(), stock: z.number().int(), price: z.number().int(), compareAtPrice: z.number().int().nullable(), costPrice: z.number().int().nullable() })
   .openapi("AdminVariantRow");
 
 adminCatalogRoutes.openapi(
   createRoute({
     method: "get", path: "/admin/variants", tags: ["Admin"], security, summary: "Every variant with price and stock (search, low stock filter) for bulk editing",
-    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), lowStock: z.enum(["true", "false"]).optional(), limit: z.coerce.number().int().min(1).max(200).default(100), offset: z.coerce.number().int().min(0).default(0) }) },
+    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), lowStock: z.enum(["true", "false"]).optional(), productId: z.string().uuid().optional().openapi({ description: "Only this product's variants" }), withoutBarcode: z.enum(["true", "false"]).optional(), limit: z.coerce.number().int().min(1).max(200).default(100), offset: z.coerce.number().int().min(0).default(0) }) },
     responses: { 200: json(z.object({ items: z.array(VariantRow), total: z.number().int() }).openapi("AdminVariantList"), "OK"), ...errors },
   }),
   async (c) => {
@@ -502,23 +517,25 @@ adminCatalogRoutes.openapi(
     const params: unknown[] = [];
     const add = (v: unknown) => (params.push(v), `$${params.length}`);
     if (f.lowStock === "true") where.push("v.stock <= 3");
+    if (f.productId) where.push(`v.product_id = ${add(f.productId)}`);
+    if (f.withoutBarcode === "true") where.push("v.barcode is null");
     if (f.q) {
       const l = add(like(f.q));
-      where.push(`(p.name->>'ar' ilike ${l} or p.name->>'fr' ilike ${l} or p.name->>'en' ilike ${l} or v.sku ilike ${l} or v.size ilike ${l})`);
+      where.push(`(p.name->>'ar' ilike ${l} or p.name->>'fr' ilike ${l} or p.name->>'en' ilike ${l} or v.sku ilike ${l} or v.barcode ilike ${l} or v.size ilike ${l})`);
     }
     const w = where.length ? `where ${where.join(" and ")}` : "";
     const base = `from public.product_variants v join public.products p on p.id = v.product_id ${w}`;
     const costs = canSeeCosts(c);
     const db = c.get("db");
     const [rows, count] = await Promise.all([
-      db.query<{ id: string; pid: string; name: unknown; path: string | null; size: string; color: string; stock: number; price: number; compare: number | null; cost: number | null }>(
+      db.query<{ id: string; pid: string; name: unknown; path: string | null; size: string; color: string; barcode: string | null; sku: string | null; stock: number; price: number; compare: number | null; cost: number | null }>(
         `select v.id, p.id as pid, p.name, (select i.path from public.product_images i where i.product_id = p.id order by i.sort_order, i.id limit 1) as path,
-                v.size, v.color, v.stock, v.price, v.compare_at_price as compare, v.cost_price as cost
+                v.size, v.color, v.barcode, v.sku, v.stock, v.price, v.compare_at_price as compare, v.cost_price as cost
            ${base} order by p.created_at desc, p.id, coalesce(array_position(array['XXS','XS','S','M','L','XL','XXL','XXXL'], v.size), 100), v.size limit ${add(f.limit)} offset ${add(f.offset)}`, params),
       db.query<{ n: number }>(`select count(*)::int as n ${base}`, params.slice(0, params.length - 2)),
     ]);
     return c.json({
-      items: rows.map((r) => ({ variantId: r.id, productId: r.pid, productName: pick(r.name, f.locale as Locale), image: imageUrl(r.path), size: r.size, color: r.color, stock: Number(r.stock), price: Number(r.price), compareAtPrice: r.compare ? Number(r.compare) : null, costPrice: !costs || r.cost === null ? null : Number(r.cost) })),
+      items: rows.map((r) => ({ variantId: r.id, productId: r.pid, productName: pick(r.name, f.locale as Locale), image: imageUrl(r.path), size: r.size, color: r.color, barcode: r.barcode, sku: r.sku, stock: Number(r.stock), price: Number(r.price), compareAtPrice: r.compare ? Number(r.compare) : null, costPrice: !costs || r.cost === null ? null : Number(r.cost) })),
       total: Number(count[0]?.n ?? 0),
     }, 200);
   },
@@ -552,5 +569,113 @@ adminCatalogRoutes.openapi(
       return count;
     });
     return c.json({ updated: n }, 200);
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Barcodes: find a variant by the code on its label, receive goods, link / generate codes
+// ---------------------------------------------------------------------------
+type VRow = { id: string; pid: string; name: unknown; path: string | null; size: string; color: string; barcode: string | null; sku: string | null; stock: number; price: number; compare: number | null; cost: number | null };
+const V_SELECT = `select v.id, p.id as pid, p.name, (select i.path from public.product_images i where i.product_id = p.id order by i.sort_order, i.id limit 1) as path,
+        v.size, v.color, v.barcode, v.sku, v.stock, v.price, v.compare_at_price as compare, v.cost_price as cost
+   from public.product_variants v join public.products p on p.id = v.product_id`;
+const vOut = (r: VRow, locale: Locale, costs: boolean) => ({ variantId: r.id, productId: r.pid, productName: pick(r.name, locale), image: imageUrl(r.path), size: r.size, color: r.color, barcode: r.barcode, sku: r.sku, stock: Number(r.stock), price: Number(r.price), compareAtPrice: r.compare ? Number(r.compare) : null, costPrice: !costs || r.cost === null ? null : Number(r.cost) });
+
+adminCatalogRoutes.openapi(
+  createRoute({
+    method: "get", path: "/admin/variants/lookup", tags: ["Admin"], security,
+    summary: "The variant whose label carries this code (barcode first, then SKU). 404 unknown_code when none.",
+    request: { query: z.object({ code: z.string().trim().min(1).max(64), locale: LocaleQuery }) },
+    responses: { 200: json(VariantRow, "Found"), ...errors },
+  }),
+  async (c) => {
+    const { code, locale } = c.req.valid("query");
+    const clean = cleanCode(code);
+    if (!clean) throw new ApiError(404, "unknown_code", "No product has this code");
+    const db = c.get("db");
+    const r = (await db.query<VRow>(`${V_SELECT} where v.barcode = $1 or upper(v.sku) = $1 order by (v.barcode = $1) desc nulls last limit 1`, [clean]))[0];
+    if (!r) throw new ApiError(404, "unknown_code", "No product has this code");
+    return c.json(vOut(r, locale as Locale, canSeeCosts(c)), 200);
+  },
+);
+
+adminCatalogRoutes.openapi(
+  createRoute({
+    method: "post", path: "/admin/variants/receive", tags: ["Admin"], security,
+    summary: "Goods received: add these quantities to the stock (all or nothing)",
+    request: { body: body(z.object({ items: z.array(z.object({ variantId: z.string().uuid(), quantity: z.number().int().min(1).max(10000) })).min(1).max(500) })) },
+    responses: { 200: json(z.object({ updated: z.number().int(), units: z.number().int(), items: z.array(z.object({ variantId: z.string().uuid(), stock: z.number().int() })) }).openapi("ReceiveResult"), "Stock updated"), ...errors },
+  }),
+  async (c) => {
+    const { items } = c.req.valid("json");
+    // The same variant scanned in two lines counts once with the sum.
+    const sum = new Map<string, number>();
+    for (const i of items) sum.set(i.variantId, (sum.get(i.variantId) ?? 0) + i.quantity);
+    const out = await c.get("db").tx(async (q) => {
+      const res: { variantId: string; stock: number }[] = [];
+      for (const [id, n] of sum) {
+        const r = await q.query<{ stock: number }>(`update public.product_variants set stock = least(stock + $2, 100000) where id = $1 returning stock`, [id, n]);
+        if (!r.length) throw new ApiError(404, "not_found", "A variant does not exist");
+        res.push({ variantId: id, stock: Number(r[0]!.stock) });
+      }
+      return res;
+    });
+    return c.json({ updated: out.length, units: [...sum.values()].reduce((a, b) => a + b, 0), items: out }, 200);
+  },
+);
+
+adminCatalogRoutes.openapi(
+  createRoute({
+    method: "put", path: "/admin/variants/{id}/barcode", tags: ["Admin"], security,
+    summary: "Link a code to one variant (e.g. a scanned label that was not known yet); null removes it",
+    request: { params: Id, query: z.object({ locale: LocaleQuery }), body: body(z.object({ barcode: z.string().trim().max(40).nullable() })) },
+    responses: { 200: json(VariantRow, "Saved"), ...errors },
+  }),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    const raw = c.req.valid("json").barcode;
+    const code = raw === null || raw === "" ? null : cleanCode(raw);
+    if (raw && !code) throw new ApiError(422, "invalid_barcode", "A barcode is 4 to 32 letters, digits, dots, dashes or underscores");
+    const db = c.get("db");
+    if (code) {
+      const other = await db.query(`select 1 from public.product_variants where barcode = $1 and id <> $2`, [code, id]);
+      if (other.length) throw new ApiError(409, "barcode_taken", "This barcode already belongs to another product", { barcode: code });
+    }
+    const done = await db.query(`update public.product_variants set barcode = $2 where id = $1 returning id`, [id, code]);
+    if (!done.length) throw new ApiError(404, "not_found", "Variant not found");
+    const r = (await db.query<VRow>(`${V_SELECT} where v.id = $1`, [id]))[0]!;
+    return c.json(vOut(r, c.req.valid("query").locale as Locale, canSeeCosts(c)), 200);
+  },
+);
+
+adminCatalogRoutes.openapi(
+  createRoute({
+    method: "post", path: "/admin/variants/barcodes", tags: ["Admin"], security,
+    summary: "Give the store's own EAN-13 code (200…) to these variants when they have none (labels to print). Variants that already have a code keep it.",
+    request: { body: body(z.object({ variantIds: z.array(z.string().uuid()).min(1).max(500) })) },
+    responses: { 200: json(z.object({ items: z.array(z.object({ variantId: z.string().uuid(), barcode: z.string(), created: z.boolean() })) }).openapi("BarcodeAssignResult"), "Codes"), ...errors },
+  }),
+  async (c) => {
+    const ids = [...new Set(c.req.valid("json").variantIds)];
+    const items = await c.get("db").tx(async (q) => {
+      const rows = await q.query<{ id: string; barcode: string | null }>(`select id, barcode from public.product_variants where id = any($1::uuid[]) for update`, [ids]);
+      if (rows.length !== ids.length) throw new ApiError(404, "not_found", "A variant does not exist");
+      const out: { variantId: string; barcode: string; created: boolean }[] = [];
+      for (const id of ids) {
+        const row = rows.find((r) => r.id === id)!;
+        if (row.barcode) { out.push({ variantId: id, barcode: row.barcode, created: false }); continue; }
+        for (;;) {
+          const n = Number((await q.query<{ n: string }>(`select nextval('public.store_barcode_seq') as n`))[0]!.n);
+          const code = storeEan13(n);
+          // A supplier code that happens to look the same: skip that number.
+          if ((await q.query(`select 1 from public.product_variants where barcode = $1`, [code])).length) continue;
+          await q.query(`update public.product_variants set barcode = $2 where id = $1`, [id, code]);
+          out.push({ variantId: id, barcode: code, created: true });
+          break;
+        }
+      }
+      return out;
+    });
+    return c.json({ items }, 200);
   },
 );

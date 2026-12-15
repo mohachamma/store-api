@@ -58,6 +58,8 @@ const RULES: Rule[] = [
   ["*", /^\/admin\/(customers|buyers)(\/|$)/, any("customers")],
   // Catalog (lists are also read by the product pickers of other screens)
   ["DELETE", /^\/admin\/products\/[^/]+$/, [["catalog", "delete"]]],
+  // Scanning a label: the catalog team (receiving goods, labels) and the shop counter (store sales).
+  ["GET", /^\/admin\/variants\/lookup$/, any("catalog", "orders")],
   ["GET", /^\/admin\/(products|categories|collections|brands|size-guides)(\/[^/]+)?$/, READ_CATALOG],
   ["*", /^\/admin\/(products|categories|collections|brands|variants|size-guides|reviews|reviews-settings)(\/|$)/, any("catalog")],
   // Storefront content
