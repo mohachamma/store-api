@@ -18,6 +18,7 @@ const adEventsOut = (pending: boolean, e: AdEvents | null) => {
 import { toWhatsappNumber } from "../lib/orders.js";
 import { loadMessages, orderPageUrl, render, waLink } from "../lib/whatsapp.js";
 import { getEnv } from "../env.js";
+import { releaseExpiredOrders } from "../lib/pending-orders.js";
 import type { AppEnv } from "../lib/types.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
@@ -132,6 +133,7 @@ adminOrderRoutes.openapi(
   }),
   async (c) => {
     const f = c.req.valid("query");
+    await releaseExpiredOrders(c.get("db"));
     const where: string[] = [];
     const params: unknown[] = [];
     const add = (v: unknown) => (params.push(v), `$${params.length}`);
@@ -366,6 +368,7 @@ adminOrderRoutes.openapi(
     const wanted = include === undefined ? null : new Set(include.split(",").map((x) => x.trim()));
     const want = (k: string) => wanted === null || wanted.has(k);
     const db = c.get("db");
+    await releaseExpiredOrders(db);
     const TZ = "Africa/Algiers";
     const day = `date_trunc('day', now() at time zone '${TZ}') at time zone '${TZ}'`;
     const live = `o.status not in ('cancelled', 'returned')`;

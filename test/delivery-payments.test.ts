@@ -288,7 +288,7 @@ describe("daily cleanup", () => {
   it("cancels orders pending for too long, deletes old notifications, refreshes parcel statuses", async () => {
     const o = await place();
     const old = await place();
-    await pg.query(`update orders set created_at = now() - interval '20 days' where order_number = $1`, [old.body.orderNumber]);
+    await pg.query(`update orders set created_at = now() - interval '13 hours' where order_number = $1`, [old.body.orderNumber]);
     await pg.query(`update admin_events set created_at = now() - interval '90 days' where id = (select min(id) from admin_events)`);
     const shipped = await place();
     await admin("POST", `/admin/orders/${await orderId(shipped.body.orderNumber)}/confirm`, {});

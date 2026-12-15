@@ -10,6 +10,7 @@ import { ipKey, phoneKey, trustedClientIp, limitIp } from "../lib/fingerprint.js
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
 import { attemptKey, computeQuote, createOrder, normalizePhone } from "../lib/orders.js";
 import { syncTracking } from "../lib/tracking.js";
+import { releaseExpiredOrders } from "../lib/pending-orders.js";
 import { loadMessages, render, waLink } from "../lib/whatsapp.js";
 import type { AppEnv } from "../lib/types.js";
 import { imageUrl } from "../lib/media.js";
@@ -150,6 +151,7 @@ orderRoutes.openapi(
   }),
   async (c) => {
     await hit(c.get("db"), LIMITS.quote(limitIp(c.req.raw.headers)));
+    await releaseExpiredOrders(c.get("db"));
     return c.json(toQuote(await computeQuote(c.get("db"), c.req.valid("json"))), 200);
   },
 );
@@ -195,6 +197,8 @@ orderRoutes.openapi(
     if (again) return c.json(again, 200);
     // Per-address limit (the per-phone one in createOrder is easy to dodge with made-up numbers).
     await hit(db, LIMITS.order(limitIp(c.req.raw.headers)));
+    // Pieces held by orders nobody confirmed in time go back on sale before this order takes its stock.
+    await releaseExpiredOrders(db);
     const pay = c.get("payment");
     if (b.paymentMethod === "chargily" && !pay.configured()) throw new ApiError(422, "payment_unavailable", "Card payment is not available right now");
     const customerId = await optionalUserId(c.req.header("authorization"), db);
