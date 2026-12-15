@@ -73,7 +73,8 @@ describe("team permissions", () => {
     expect((await api(staff, "GET", "/admin/orders")).status).toBe(200);
     expect((await api(staff, "GET", "/admin/customers")).status).toBe(200);
     expect((await api(staff, "GET", "/admin/products")).status).toBe(200); // shop sales pick products
-    for (const [m, p] of [["GET", "/admin/profit"], ["GET", "/admin/expenses"], ["GET", "/admin/shipping"], ["GET", "/admin/admins"], ["GET", "/admin/discount-codes"], ["PUT", "/admin/site"], ["POST", "/admin/variants/bulk"], ["DELETE", "/admin/orders/00000000-0000-0000-0000-000000000000"], ["DELETE", "/admin/customers/00000000-0000-0000-0000-000000000000"]] as const) {
+    expect((await api(staff, "GET", "/admin/variants/lookup?code=NOPE1234")).body.error.code).toBe("unknown_code"); // shop sales scan labels
+    for (const [m, p] of [["GET", "/admin/profit"], ["GET", "/admin/expenses"], ["GET", "/admin/shipping"], ["GET", "/admin/admins"], ["GET", "/admin/discount-codes"], ["PUT", "/admin/site"], ["POST", "/admin/variants/bulk"], ["POST", "/admin/variants/receive"], ["POST", "/admin/variants/barcodes"], ["DELETE", "/admin/orders/00000000-0000-0000-0000-000000000000"], ["DELETE", "/admin/customers/00000000-0000-0000-0000-000000000000"]] as const) {
       const r = await api(staff, m, p, m === "GET" || m === "DELETE" ? undefined : {});
       expect([m, p, r.status, r.body?.error?.code]).toEqual([m, p, 403, "no_permission"]);
     }
