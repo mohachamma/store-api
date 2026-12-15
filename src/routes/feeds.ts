@@ -14,9 +14,15 @@ import type { AppEnv } from "../lib/types.js";
 export const feedRoutes = new OpenAPIHono<AppEnv>();
 
 const MAX_ITEMS = 5000;
+/** Characters XML 1.0 does not allow (control characters, U+FFFE/FFFF) are dropped. */
+const allowedInXml = (ch: string) => {
+  const n = ch.codePointAt(0)!;
+  return n === 0x9 || n === 0xa || n === 0xd || (n >= 0x20 && n !== 0xfffe && n !== 0xffff);
+};
 const xml = (s: string) =>
-  s
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f￾￿]/g, "")
+  [...s]
+    .filter(allowedInXml)
+    .join("")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
