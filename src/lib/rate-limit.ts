@@ -61,5 +61,10 @@ export const LIMITS = {
           { bucket: `order-day:ip:${idKey(ip)}`, max: 40, windowSeconds: 24 * HOUR },
         ]
       : [],
+  /** Finding an order by number + phone: per visitor, and per order number so many addresses cannot guess one order's phone. */
+  lookup: (orderNumber: number, ip: string | null): Limit[] => [
+    { bucket: `lookup:order:${orderNumber}`, max: 10, windowSeconds: HOUR },
+    ...(ip ? [{ bucket: `lookup:ip:${idKey(ip)}`, max: 20, windowSeconds: HOUR }] : []),
+  ],
   quote: (ip: string | null): Limit[] => (ip ? [{ bucket: `quote:ip:${idKey(ip)}`, max: 300, windowSeconds: 10 * MIN }] : []),
 };
