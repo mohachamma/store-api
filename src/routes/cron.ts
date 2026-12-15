@@ -6,6 +6,7 @@ import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { sendPurchase } from "../lib/ad-events.js";
 import { syncTracking } from "../lib/tracking.js";
 import { cronCheckIn } from "../lib/sentry.js";
+import { expirePendingOrders } from "../lib/pending-orders.js";
 import type { AppEnv } from "../lib/types.js";
 
 const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int(), stockAlertsExpired: z.number().int(), rateLimitsCleared: z.number().int(), visitorCodesCleared: z.number().int() }).openapi("CleanupResult");
@@ -17,7 +18,7 @@ cronRoutes.openapi(
     method: "get",
     path: "/cron/cleanup",
     tags: ["Cron"],
-    summary: "Daily cleanup (Vercel Cron): cancel orders left pending too long, delete old notifications, refresh parcel statuses",
+    summary: "Daily cleanup (Vercel Cron): cancel orders left pending more than 12 hours, delete old notifications, refresh parcel statuses",
     responses: { 200: { description: "Done", content: { "application/json": { schema: Result } } }, 401: { description: "Wrong secret", content: { "application/json": { schema: ErrorSchema } } } },
   }),
   async (c) => {
@@ -31,7 +32,7 @@ cronRoutes.openapi(
 
 async function cleanup(c: Context<AppEnv>): Promise<z.infer<typeof Result>> {
   const db = c.get("db");
-  const expired = await db.query<{ n: number }>(`select public.expire_pending_orders(14) as n`);
+  const expired = await expirePendingOrders(db);
   const events = await db.query<{ id: string }>(`delete from public.admin_events where created_at < now() - interval '60 days' returning id`);
   // Connection fingerprints are only a short-term hint (several numbers from one connection in a day): erase them after 90 days.
   const ips = await db.query<{ id: string }>(`update public.orders set ip_key = null where ip_key is not null and created_at < now() - interval '90 days' returning id`);
@@ -64,5 +65,5 @@ async function cleanup(c: Context<AppEnv>): Promise<z.infer<typeof Result>> {
   const limits = await db.query<{ bucket: string }>(`delete from public.rate_limits where reset_at < now() - interval '1 day' returning bucket`);
   // Daily visitor codes (one-way, change every day) are only needed on their own day.
   const visitors = await db.query<{ n: number }>(`with d as (delete from public.analytics_visitors where day < (now() at time zone 'Africa/Algiers')::date - 1 returning 1) select count(*)::int as n from d`);
-  return { expiredOrders: Number(expired[0]?.n ?? 0), deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length, visitorCodesCleared: Number(visitors[0]?.n ?? 0) };
+  return { expiredOrders: expired, deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length, visitorCodesCleared: Number(visitors[0]?.n ?? 0) };
 }

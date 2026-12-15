@@ -7,6 +7,7 @@ import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { LocaleQuery, pick, pickOrNull } from "../lib/i18n.js";
 import { imageUrl } from "../lib/media.js";
 import type { AppEnv } from "../lib/types.js";
+import { releaseExpiredOrders } from "../lib/pending-orders.js";
 import { AUDIENCES, audiencesFor, DEPARTMENTS } from "../lib/audience.js";
 
 // ---------------------------------------------------------------------------
@@ -489,6 +490,7 @@ catalogRoutes.openapi(
     const { slug } = c.req.valid("param");
     const { locale } = c.req.valid("query");
     const db = c.get("db");
+    await releaseExpiredOrders(db);
     const row = (await db.query<SummaryRow & { description: unknown; audience: (typeof AUDIENCES)[number]; category_id: string }>(`${SUMMARY_SQL.replace("select p.id,", "select p.description, p.audience, p.category_id, p.id,")} where p.slug = $1 and p.is_published`, [slug]))[0];
     if (!row) throw new ApiError(404, "not_found", "Product not found");
     const [images, variants, path, guideIds] = await Promise.all([
