@@ -50,6 +50,8 @@ const any = (...p: Permission[]) => p.map((x) => [x]);
 const READ_CATALOG = any("catalog", "content", "orders", "marketing");
 const RULES: Rule[] = [
   ["GET", /^\/admin\/me$/, [[]]],
+  // New-order notifications on your own devices (who receives them is decided by the orders permission).
+  ["*", /^\/admin\/push(\/|$)/, [[]]],
   ["POST", /^\/admin\/uploads$/, any("catalog", "content", "settings")],
   // Sales
   ["DELETE", /^\/admin\/orders\/[^/]+$/, [["orders", "delete"]]],

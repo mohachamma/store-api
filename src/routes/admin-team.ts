@@ -100,6 +100,8 @@ adminTeamRoutes.openapi(
       `insert into public.admin_permissions (user_id, role, permissions) values ($1, 'custom', '{}') on conflict (user_id) do update set role = 'custom', permissions = '{}'`,
       [id],
     );
+    // No more new-order notifications on their devices.
+    await c.get("db").query(`delete from public.admin_push_subscriptions where user_id = $1`, [id]);
     return c.json({ ok: true as const }, 200);
   },
 );

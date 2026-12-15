@@ -30,12 +30,14 @@
     "hono": "^4.13.21",
     "jose": "^6.2.18",
     "postgres": "^4.1.1",
+    "web-push": "4.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.0",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.6",
+    "@types/web-push": "3.6.4",
     "eslint": "^10.15.0",
     "globals": "^17.14.0",
     "tsx": "^4.23.15",
