@@ -34,6 +34,7 @@ import { adminRoutes } from "./routes/admin.js";
 import { authRoutes } from "./routes/auth.js";
 import { catalogRoutes } from "./routes/catalog.js";
 import { cronRoutes } from "./routes/cron.js";
+import { feedRoutes } from "./routes/feeds.js";
 import { pagesRoutes } from "./routes/pages.js";
 import { paymentRoutes } from "./routes/payments.js";
 import { healthRoutes } from "./routes/health.js";
@@ -113,6 +114,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", analyticsRoutes);
   app.route("/", reviewRoutes);
   app.route("/", pagesRoutes);
+  app.route("/", feedRoutes);
   app.route("/", cronRoutes);
   // Signed-in customers only.
   app.use("/me", requireUser);
