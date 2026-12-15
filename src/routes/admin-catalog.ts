@@ -508,7 +508,7 @@ const VariantRow = z
 adminCatalogRoutes.openapi(
   createRoute({
     method: "get", path: "/admin/variants", tags: ["Admin"], security, summary: "Every variant with price and stock (search, low stock filter) for bulk editing",
-    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), lowStock: z.enum(["true", "false"]).optional(), productId: z.string().uuid().optional().openapi({ description: "Only this product's variants" }), withoutBarcode: z.enum(["true", "false"]).optional(), limit: z.coerce.number().int().min(1).max(200).default(100), offset: z.coerce.number().int().min(0).default(0) }) },
+    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), lowStock: z.enum(["true", "false"]).optional(), productId: z.string().uuid().optional().openapi({ description: "Only this product's variants" }), categoryId: z.string().uuid().optional().openapi({ description: "Only this category and its sub-categories" }), withoutBarcode: z.enum(["true", "false"]).optional(), limit: z.coerce.number().int().min(1).max(1000).default(100), offset: z.coerce.number().int().min(0).default(0) }) },
     responses: { 200: json(z.object({ items: z.array(VariantRow), total: z.number().int() }).openapi("AdminVariantList"), "OK"), ...errors },
   }),
   async (c) => {
@@ -519,6 +519,8 @@ adminCatalogRoutes.openapi(
     if (f.lowStock === "true") where.push("v.stock <= 3");
     if (f.productId) where.push(`v.product_id = ${add(f.productId)}`);
     if (f.withoutBarcode === "true") where.push("v.barcode is null");
+    if (f.categoryId)
+      where.push(`p.category_id in (with recursive sub as (select id from public.categories where id = ${add(f.categoryId)} union all select k.id from public.categories k join sub on k.parent_id = sub.id) select id from sub)`);
     if (f.q) {
       const l = add(like(f.q));
       where.push(`(p.name->>'ar' ilike ${l} or p.name->>'fr' ilike ${l} or p.name->>'en' ilike ${l} or v.sku ilike ${l} or v.barcode ilike ${l} or v.size ilike ${l})`);
@@ -621,6 +623,63 @@ adminCatalogRoutes.openapi(
       return res;
     });
     return c.json({ updated: out.length, units: [...sum.values()].reduce((a, b) => a + b, 0), items: out }, 200);
+  },
+);
+
+adminCatalogRoutes.openapi(
+  createRoute({
+    method: "post", path: "/admin/variants/count", tags: ["Admin"], security,
+    summary:
+      "Stock count (inventory): for each variant, what the dashboard showed when counting started (`expected`) and what was found on the shelf (`counted`). " +
+      "The stock moves by the difference (counted − expected), so a piece sold while counting is not lost. All or nothing.",
+    request: {
+      body: body(z.object({ items: z.array(z.object({ variantId: z.string().uuid(), expected: z.number().int().min(-100000).max(100000), counted: z.number().int().min(0).max(100000) })).min(1).max(2000) })),
+    },
+    responses: {
+      200: json(
+        z.object({
+          /** Variants whose stock changed. */
+          updated: z.number().int(),
+          /** Pieces expected vs found, and the totals of the gaps. */
+          expected: z.number().int(),
+          counted: z.number().int(),
+          missing: z.number().int(),
+          extra: z.number().int(),
+          items: z.array(z.object({ variantId: z.string().uuid(), stock: z.number().int(), difference: z.number().int() })),
+        }).openapi("StockCountResult"),
+        "Stock corrected",
+      ),
+      ...errors,
+    },
+  }),
+  async (c) => {
+    const { items } = c.req.valid("json");
+    const seen = new Set<string>();
+    for (const i of items) {
+      if (seen.has(i.variantId)) throw new ApiError(422, "duplicate_variant", "The same variant is listed twice");
+      seen.add(i.variantId);
+    }
+    const out = await c.get("db").tx(async (q) => {
+      const res: { variantId: string; stock: number; difference: number }[] = [];
+      for (const i of items) {
+        const diff = i.counted - i.expected;
+        const r = diff
+          ? await q.query<{ stock: number }>(`update public.product_variants set stock = least(greatest(stock + $2, 0), 100000) where id = $1 returning stock`, [i.variantId, diff])
+          : await q.query<{ stock: number }>(`select stock from public.product_variants where id = $1`, [i.variantId]);
+        if (!r.length) throw new ApiError(404, "not_found", "A variant does not exist");
+        res.push({ variantId: i.variantId, stock: Number(r[0]!.stock), difference: diff });
+      }
+      return res;
+    });
+    const sum = (f: (i: (typeof items)[number]) => number) => items.reduce((a, i) => a + f(i), 0);
+    return c.json({
+      updated: out.filter((o) => o.difference !== 0).length,
+      expected: sum((i) => i.expected),
+      counted: sum((i) => i.counted),
+      missing: sum((i) => Math.max(0, i.expected - i.counted)),
+      extra: sum((i) => Math.max(0, i.counted - i.expected)),
+      items: out,
+    }, 200);
   },
 );
 

@@ -124,3 +124,44 @@ describe("barcodes on variants", () => {
     expect((await call("GET", `/admin/variants?q=${ia.barcode}`)).body.items.map((v: any) => v.variantId)).toEqual([a]);
   });
 });
+
+describe("stock count", () => {
+  it("moves the stock by the difference only (a sale during the count is kept), all or nothing", async () => {
+    const a = await vid("HEAVY-TEE-CREAM-S");
+    const b = await vid("HEAVY-TEE-CREAM-M");
+    const stock = async (id: string) => (await pg.query<{ stock: number }>(`select stock from product_variants where id = $1`, [id])).rows[0]!.stock;
+    await pg.query(`update product_variants set stock = 10 where id = $1`, [a]);
+    await pg.query(`update product_variants set stock = 4 where id = $1`, [b]);
+    // Counting starts (expected 10 and 4); one piece of A is sold meanwhile (10 → 9).
+    await pg.query(`update product_variants set stock = 9 where id = $1`, [a]);
+    const r = await call("POST", "/admin/variants/count", { items: [{ variantId: a, expected: 10, counted: 8 }, { variantId: b, expected: 4, counted: 6 }] });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ updated: 2, expected: 14, counted: 14, missing: 2, extra: 2 });
+    expect(await stock(a)).toBe(7); // 9 now, 2 missing on the shelf
+    expect(await stock(b)).toBe(6);
+    // Unknown variant: nothing changes.
+    const bad = await call("POST", "/admin/variants/count", { items: [{ variantId: a, expected: 7, counted: 0 }, { variantId: "00000000-0000-4000-8000-000000000009", expected: 1, counted: 1 }] });
+    expect(bad.status).toBe(404);
+    expect(await stock(a)).toBe(7);
+    expect((await call("POST", "/admin/variants/count", { items: [{ variantId: a, expected: 7, counted: 1 }, { variantId: a, expected: 7, counted: 2 }] })).body.error.code).toBe("duplicate_variant");
+    // Never below zero.
+    await call("POST", "/admin/variants/count", { items: [{ variantId: b, expected: 20, counted: 0 }] });
+    expect(await stock(b)).toBe(0);
+  });
+
+  it("lists a category's variants (sub-categories included)", async () => {
+    const cat = (await pg.query<{ category_id: string }>(`select category_id from products p join product_variants v on v.product_id = p.id where v.sku = 'HEAVY-TEE-CREAM-S'`)).rows[0]!.category_id;
+    const r = await call("GET", `/admin/variants?categoryId=${cat}&limit=1000`);
+    expect(r.status).toBe(200);
+    const [{ n }] = (await pg.query<{ n: number }>(`select count(*)::int n from product_variants v join products p on p.id = v.product_id where p.category_id = $1`, [cat])).rows;
+    expect(r.body.total).toBe(n);
+    expect(r.body.items.some((i: { sku: string }) => i.sku === "HEAVY-TEE-CREAM-S")).toBe(true);
+  });
+
+  it("order staff cannot correct the stock", async () => {
+    const staff = await new SignJWT({ app_metadata: { role: "admin" } }).setProtectedHeader({ alg: "HS256" }).setSubject("00000000-0000-0000-0000-0000000000ab").setExpirationTime("1h").sign(new TextEncoder().encode(SECRET));
+    await pg.query(`insert into admin_permissions (user_id, role, permissions) values ('00000000-0000-0000-0000-0000000000ab', 'orders', '{orders,customers}') on conflict do nothing`);
+    const res = await app.request("/admin/variants/count", { method: "POST", headers: { authorization: `Bearer ${staff}`, "content-type": "application/json" }, body: JSON.stringify({ items: [{ variantId: await vid("HEAVY-TEE-CREAM-S"), expected: 1, counted: 1 }] }) });
+    expect(res.status).toBe(403);
+  });
+});
