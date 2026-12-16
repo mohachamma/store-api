@@ -6,6 +6,7 @@ import { optionalUserId } from "../lib/auth.js";
 import { AttributionSchema, cleanAttribution } from "../lib/attribution.js";
 import { getSetting } from "../lib/catalog.js";
 import { AdMatchInput, sendPurchase, trustedClientUa } from "../lib/ad-events.js";
+import { notifyTeam } from "../lib/push.js";
 import { ipKey, phoneKey, trustedClientIp, limitIp } from "../lib/fingerprint.js";
 import { carrierTrackingUrl } from "../lib/delivery/index.js";
 import { attemptKey, computeQuote, createOrder, normalizePhone } from "../lib/orders.js";
@@ -233,6 +234,18 @@ orderRoutes.openapi(
     }
     // Purchase sent to the ad platforms now when the owner chose "when the order is placed" (never blocks the order).
     await sendPurchase(db, r.orderId, "placed");
+    // Notification on the phones of the team members who handle orders (no customer data in it).
+    const units = b.items.reduce((n, i) => n + i.quantity, 0);
+    const amount = String(r.quote.total).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+    await notifyTeam(
+      db,
+      c.get("push"),
+      (l) =>
+        l === "fr"
+          ? { title: `Nouvelle commande #${r.orderNumber}`, body: `${units} article${units > 1 ? "s" : ""} · ${amount} DA${b.paymentMethod === "chargily" ? " · carte" : ""}`, url: `/orders/${r.orderId}`, tag: `order-${r.orderNumber}` }
+          : { title: `طلب جديد #${r.orderNumber}`, body: `${units} قطعة · ${amount} دج${b.paymentMethod === "chargily" ? " · بطاقة" : ""}`, url: `/orders/${r.orderId}`, tag: `order-${r.orderNumber}` },
+      { permission: "orders" },
+    );
     return c.json(
       { orderNumber: r.orderNumber, token: r.token, status: "pending" as const, paymentMethod: b.paymentMethod, checkoutUrl, subtotal: r.quote.subtotal, shippingFee: r.quote.shippingFee, discountTotal: r.quote.discountTotal, total: r.quote.total },
       200,

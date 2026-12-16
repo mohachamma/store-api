@@ -345,7 +345,7 @@ catalogRoutes.openapi(
 // ---------------------------------------------------------------------------
 const ListQuery = z.object({
   locale: LocaleQuery,
-  q: z.string().trim().max(100).optional().openapi({ description: "Search in product names (any language)" }),
+  q: z.string().trim().max(100).optional().openapi({ description: "Search in product, category and brand names (any language; forgives typos, accents and Arabic spelling variants)" }),
   category: z.string().optional().openapi({ description: "Category slug (its sub-categories are included)" }),
   brand: z.string().optional().openapi({ description: "Brand slug: only this brand's products" }),
   size: z.string().max(10).optional(),
@@ -353,10 +353,23 @@ const ListQuery = z.object({
   color: z.string().max(40).optional(),
   minPrice: z.coerce.number().int().min(0).optional(),
   maxPrice: z.coerce.number().int().min(0).optional(),
-  sort: z.enum(["newest", "price_asc", "price_desc", "discount"]).default("newest"),
+  sort: z.enum(["relevance", "newest", "price_asc", "price_desc", "discount"]).optional().openapi({ description: "Default: relevance when `q` is given, else newest" }),
   limit: z.coerce.number().int().min(1).max(100).default(48),
   offset: z.coerce.number().int().min(0).default(0),
 });
+
+/** Text a search looks in: product, category and brand names in every language, normalized like the search words. */
+const searchDoc = (p: string, c: string, b: string) =>
+  `public.search_norm(concat_ws(' ', ${p}.name->>'ar', ${p}.name->>'fr', ${p}.name->>'en', ${c}.name->>'ar', ${c}.name->>'fr', ${c}.name->>'en', ${b}.name))`;
+const SEARCH_DOC = searchDoc("p", "c", "b");
+/** A misspelled word must be closer than this (pg_trgm word_similarity, 0–1): "jaket" ↔ "jacket" 0.44, "hodie" ↔ "hoodie" 0.63, "robe" ↔ "rose" 0.40 (refused). */
+const WORD_SIMILARITY = 0.4;
+/** True when some published product contains the word as typed (then close spellings are not added: "chaussure" never brings socks). */
+const WORD_EXISTS = (w: string) =>
+  `exists (select 1 from public.products p2 join public.categories c2 on c2.id = p2.category_id left join public.brands b2 on b2.id = p2.brand_id and b2.is_active
+     where p2.is_published and strpos(${searchDoc("p2", "c2", "b2")}, public.search_norm(${w})) > 0)`;
+/** The search words (at most 6, 1–40 characters each). */
+export const searchWords = (q: string) => q.split(/[\s,;/+]+/).map((w) => w.trim().slice(0, 40)).filter(Boolean).slice(0, 6);
 
 /** Ids of a category (by slug) and all its sub-categories. */
 const SUBTREE = (slugParam: string) =>
@@ -376,8 +389,14 @@ function listWhere(q: ListFilters, skip: Array<keyof ListFilters> = []) {
   if (q.category && use("category")) where.push(`p.category_id in (${SUBTREE(add(q.category))})`);
   if (q.brand && use("brand")) where.push(`b.slug = ${add(q.brand)}`);
   if (q.q && use("q")) {
-    const like = add(`%${q.q.replace(/[\\%_]/g, "\\$&")}%`);
-    where.push(`(p.name->>'ar' ilike ${like} or p.name->>'fr' ilike ${like} or p.name->>'en' ilike ${like} or c.name->>'ar' ilike ${like} or c.name->>'fr' ilike ${like} or c.name->>'en' ilike ${like})`);
+    // Every word must appear in the product's text. A word (4+ letters) found in no product at all is taken as a typo:
+    // then a close spelling counts ("jaket" → jacket).
+    for (const w of searchWords(q.q)) {
+      const p = `${add(w)}::text`;
+      where.push(
+        `(strpos(${SEARCH_DOC}, public.search_norm(${p})) > 0 or (char_length(${p}) >= 4 and extensions.word_similarity(public.search_norm(${p}), ${SEARCH_DOC}) > ${WORD_SIMILARITY} and not ${WORD_EXISTS(p)}))`,
+      );
+    }
   }
   if (q.minPrice !== undefined && use("minPrice")) where.push(`mv.price >= ${add(q.minPrice)}`);
   if (q.maxPrice !== undefined && use("maxPrice")) where.push(`mv.price <= ${add(q.maxPrice)}`);
@@ -397,12 +416,19 @@ catalogRoutes.openapi(
   async (c) => {
     const q = c.req.valid("query");
     const { where, params, add } = listWhere(q);
-    const order = {
+    const sort = q.sort ?? (q.q ? "relevance" : "newest");
+    // Relevance: the whole text found as typed first, then the closest spelling, then the newest.
+    const relevance = () => {
+      const p = `${add(q.q ?? "")}::text`;
+      return `(strpos(${SEARCH_DOC}, public.search_norm(${p})) > 0) desc, extensions.word_similarity(public.search_norm(${p}), ${SEARCH_DOC}) desc, p.created_at desc, p.id`;
+    };
+    const order = sort === "relevance" && q.q ? relevance() : {
+      relevance: "p.created_at desc, p.id",
       newest: "p.created_at desc, p.id",
       price_asc: "mv.price asc, p.id",
       price_desc: "mv.price desc, p.id",
       discount: "(1 - mv.price::numeric / nullif(mv.compare_at_price, 0)) desc nulls last, p.created_at desc",
-    }[q.sort];
+    }[sort];
 
     const rows = await c.get("db").query<SummaryRow>(
       `${SUMMARY_SQL} where ${where} order by ${order} limit ${add(q.limit)} offset ${add(q.offset)}`,

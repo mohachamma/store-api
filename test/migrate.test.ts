@@ -1,15 +1,14 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 import { applyMigrations, type MigrationTarget } from "../src/lib/migrate.js";
-import { SUPABASE_STUBS } from "./helpers/db.js";
+import { newPglite, SUPABASE_STUBS } from "./helpers/db.js";
 
 const dir = join(import.meta.dirname, "..", "supabase", "migrations");
 const real = readdirSync(dir).filter((f) => f.endsWith(".sql")).map((f) => ({ version: f.replace(/\.sql$/, ""), sql: readFileSync(join(dir, f), "utf8") }));
 
 async function blank() {
-  const pg = new PGlite();
+  const pg = newPglite();
   await pg.exec(SUPABASE_STUBS);
   const target: MigrationTarget = {
     run: (q) => pg.exec(q),

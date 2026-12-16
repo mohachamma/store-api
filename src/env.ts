@@ -47,6 +47,9 @@ const EnvSchema = z.object({
    * without keeping the number). Use a long random value, keep it in Vercel env only, and NEVER change it later (old fingerprints would stop matching). Secret.
    */
   FINGERPRINT_SECRET: z.string().min(32).optional(),
+  // Optional own VAPID keys for Web Push (base64url); without them the pair is derived from FINGERPRINT_SECRET.
+  VAPID_PUBLIC_KEY: z.string().regex(/^[A-Za-z0-9_-]{80,100}$/).optional(),
+  VAPID_PRIVATE_KEY: z.string().regex(/^[A-Za-z0-9_-]{40,50}$/).optional(),
   /** Shared with the storefront, which forwards the visitor's IP address with it (otherwise the API only sees the storefront's server). Secret. */
   STOREFRONT_SECRET: z.string().min(16).optional(),
   /** Meta Conversions API access token (Events Manager → your dataset → Settings → Conversions API → Generate access token). Secret. */

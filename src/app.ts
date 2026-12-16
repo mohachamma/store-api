@@ -34,6 +34,9 @@ import { adminRoutes } from "./routes/admin.js";
 import { authRoutes } from "./routes/auth.js";
 import { catalogRoutes } from "./routes/catalog.js";
 import { cronRoutes } from "./routes/cron.js";
+import { type PushSender, webPushSender } from "./lib/push.js";
+import { adminPushRoutes } from "./routes/admin-push.js";
+import { feedRoutes } from "./routes/feeds.js";
 import { pagesRoutes } from "./routes/pages.js";
 import { paymentRoutes } from "./routes/payments.js";
 import { healthRoutes } from "./routes/health.js";
@@ -49,13 +52,13 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.43.0",
+    version: "0.47.0",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
 
 /** `deps.db` lets tests inject an in-process database; production connects lazily from DATABASE_URL. */
-export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Record<string, DeliveryProvider>; payment?: PaymentProvider; admins?: AdminDirectory; passwords?: PasswordChecker } = {}) {
+export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Record<string, DeliveryProvider>; payment?: PaymentProvider; admins?: AdminDirectory; passwords?: PasswordChecker; push?: PushSender } = {}) {
   const db = deps.db ?? lazyDb();
   const storage = deps.storage ?? r2Storage;
   const delivery = deps.delivery ?? buildProviders();
@@ -63,6 +66,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   const admins = deps.admins ?? supabaseAdmins();
   // Leaked-password check (Have I Been Pwned). Tests never reach the internet: they pass their own checker.
   const passwords = deps.passwords ?? (process.env.NODE_ENV === "test" ? noPasswordCheck : hibpPasswords());
+  const push = deps.push ?? webPushSender();
   const app = new OpenAPIHono<AppEnv>({
     // Uniform validation error format for every route.
     defaultHook: (result, c) => {
@@ -84,6 +88,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
     c.set("payment", payment);
     c.set("admins", admins);
     c.set("passwords", passwords);
+    c.set("push", push);
     await next();
   });
   app.use("*", secureHeaders());
@@ -113,6 +118,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", analyticsRoutes);
   app.route("/", reviewRoutes);
   app.route("/", pagesRoutes);
+  app.route("/", feedRoutes);
   app.route("/", cronRoutes);
   // Signed-in customers only.
   app.use("/me", requireUser);
@@ -136,6 +142,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", adminPagesRoutes);
   app.route("/", adminSizeGuideRoutes);
   app.route("/", adminTrackingRoutes);
+  app.route("/", adminPushRoutes);
   app.route("/", adminStockAlertRoutes);
   app.route("/", adminAnalyticsRoutes);
   app.route("/", adminReviewRoutes);

@@ -4,6 +4,7 @@ import type { Db } from "./db.js";
 import type { DeliveryProvider } from "./delivery/types.js";
 import type { PaymentProvider } from "./payments/types.js";
 import type { Permission } from "./permissions.js";
+import type { PushSender } from "./push.js";
 
 /** Where uploaded images go (Cloudflare R2 in production, a fake in tests). */
 export interface ImageStorage {
@@ -11,4 +12,4 @@ export interface ImageStorage {
 }
 
 /** Hono context shared by all routes. */
-export type AppEnv = { Variables: { db: Db; storage: ImageStorage; delivery: Record<string, DeliveryProvider>; payment: PaymentProvider; admins: AdminDirectory; passwords: PasswordChecker; adminId?: string; perms?: ReadonlySet<Permission>; userId?: string; userEmail?: string } };
+export type AppEnv = { Variables: { db: Db; storage: ImageStorage; delivery: Record<string, DeliveryProvider>; payment: PaymentProvider; admins: AdminDirectory; passwords: PasswordChecker; push: PushSender; adminId?: string; perms?: ReadonlySet<Permission>; userId?: string; userEmail?: string } };

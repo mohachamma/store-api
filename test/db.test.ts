@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { PGlite } from "@electric-sql/pglite";
+import type { PGlite } from "@electric-sql/pglite";
+import { newPglite } from "./helpers/db.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 // Runs the real migrations + seed on an in-process Postgres. Supabase-specific pieces
@@ -39,7 +40,7 @@ const admin = { sub: "00000000-0000-0000-0000-0000000000aa", app_metadata: { rol
 const count = async (sql: string) => Number(((await db.query<{ n: string }>(sql)).rows[0] as { n: string }).n);
 
 beforeAll(async () => {
-  db = new PGlite();
+  db = newPglite();
   await db.exec(SUPABASE_STUBS);
   const files = readdirSync(join(root, "migrations")).filter((f) => f.endsWith(".sql")).sort();
   for (const f of files) await db.exec(readFileSync(join(root, "migrations", f), "utf8"));
