@@ -83,37 +83,48 @@ let started = false;
 /** Starts Sentry once (Vercel entry / local server). No DSN = nothing happens. */
 export function initSentry(overrides: Partial<NodeOptions> = {}): void {
   const dsn = overrides.dsn ?? process.env.SENTRY_DSN;
-  if (started || !dsn) return;
+  if (started) return;
   started = true;
-  Sentry.init({
-    dsn,
-    environment: process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "development",
-    release: process.env.VERCEL_GIT_COMMIT_SHA,
-    dataCollection: PRIVATE_DATA,
-    // 10% of requests are traced (speed of routes, database and outside calls).
-    tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0.1),
-    // Our own warn/error log lines (they never contain personal data) go to Sentry Logs.
-    integrations: [Sentry.consoleLoggingIntegration({ levels: ["warn", "error"] })],
-    beforeSend: (event) => scrubEvent(event),
-    beforeSendSpan: (span) => {
-      span.name = scrubText(stripQuery(span.name));
-      cleanData(span.attributes as Record<string, unknown>);
-      return span;
-    },
-    beforeSendLog: (log) => {
-      if (typeof log.message === "string") log.message = scrubText(log.message);
-      for (const [k, v] of Object.entries(log.attributes ?? {})) {
-        if (typeof v === "string") log.attributes![k] = scrubText(v);
-      }
-      return log;
-    },
-    beforeBreadcrumb: (b) => {
-      if (b.message) b.message = scrubText(b.message);
-      cleanData(b.data);
-      return b;
-    },
-    ...overrides,
-  });
+  if (!dsn) {
+    if (process.env.VERCEL) console.info("sentry: off (no SENTRY_DSN)");
+    return;
+  }
+  try {
+    Sentry.init({
+      dsn,
+      environment: process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "development",
+      release: process.env.VERCEL_GIT_COMMIT_SHA,
+      dataCollection: PRIVATE_DATA,
+      // 10% of requests are traced (speed of routes, database and outside calls).
+      tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0.1),
+      // Our own warn/error log lines (they never contain personal data) go to Sentry Logs.
+      integrations: [Sentry.consoleLoggingIntegration({ levels: ["warn", "error"] })],
+      beforeSend: (event) => scrubEvent(event),
+      beforeSendSpan: (span) => {
+        span.name = scrubText(stripQuery(span.name));
+        cleanData(span.attributes as Record<string, unknown>);
+        return span;
+      },
+      beforeSendLog: (log) => {
+        if (typeof log.message === "string") log.message = scrubText(log.message);
+        for (const [k, v] of Object.entries(log.attributes ?? {})) {
+          if (typeof v === "string") log.attributes![k] = scrubText(v);
+        }
+        return log;
+      },
+      beforeBreadcrumb: (b) => {
+        if (b.message) b.message = scrubText(b.message);
+        cleanData(b.data);
+        return b;
+      },
+      ...overrides,
+    });
+  } catch (err) {
+    // Never block the API; say why in the hosting log (no personal data in this message).
+    console.error("sentry: init failed", err instanceof Error ? scrubText(err.message) : "unknown");
+  }
+  // One line per cold start, so the hosting log shows whether monitoring runs.
+  if (process.env.VERCEL) console.info(`sentry: ${sentryOn() ? "on" : "off"}`);
 }
 
 /**
