@@ -64,6 +64,8 @@ const RULES: Rule[] = [
   ["GET", /^\/admin\/variants\/lookup$/, any("catalog", "orders")],
   ["GET", /^\/admin\/(products|categories|collections|brands|size-guides)(\/[^/]+)?$/, READ_CATALOG],
   ["*", /^\/admin\/(products|categories|collections|brands|variants|size-guides|reviews|reviews-settings)(\/|$)/, any("catalog")],
+  // Translations learned by the name fields (category / product forms and storefront cards).
+  ["*", /^\/admin\/translation-terms(\/|$)/, any("catalog", "content")],
   // Storefront content
   ["*", /^\/admin\/(slides|home-cards|why-us|newsletter|looks|brands-strip|offers|sale-page|site|women-page|men-page|kids-page|pages)(\/|$)/, any("content")],
   // Marketing & money
