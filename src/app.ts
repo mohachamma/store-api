@@ -5,7 +5,7 @@ import { getEnv } from "./env.js";
 import { lazyDb, type Db } from "./lib/db.js";
 import { errorBody, handleError } from "./lib/errors.js";
 import { perf } from "./lib/perf.js";
-import { Sentry, sentryOn, sentryRequests } from "./lib/sentry.js";
+import { initSentry, Sentry, sentryOn, sentryRequests } from "./lib/sentry.js";
 import { refreshStorefront } from "./lib/storefront-refresh.js";
 import { supabaseAdmins, type AdminDirectory } from "./lib/admins.js";
 import { hibpPasswords, noPasswordCheck, type PasswordChecker } from "./lib/pwned.js";
@@ -77,6 +77,8 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
     },
   });
 
+  // Vercel may load this module without running src/instrument.ts first: start Sentry here too (runs once).
+  if (process.env.NODE_ENV !== "test") initSentry();
   // Names each traced request after its route; errors are reported by handleError only (never 4xx).
   if (sentryOn()) {
     app.use("*", sentryRequests());
