@@ -36,6 +36,7 @@ import { catalogRoutes } from "./routes/catalog.js";
 import { cronRoutes } from "./routes/cron.js";
 import { type PushSender, webPushSender } from "./lib/push.js";
 import { adminPushRoutes } from "./routes/admin-push.js";
+import { adminTermRoutes } from "./routes/admin-terms.js";
 import { feedRoutes } from "./routes/feeds.js";
 import { pagesRoutes } from "./routes/pages.js";
 import { paymentRoutes } from "./routes/payments.js";
@@ -52,7 +53,7 @@ export const OPENAPI_INFO = {
   openapi: "3.1.0",
   info: {
     title: "Store API",
-    version: "0.47.0",
+    version: "0.48.0",
     description: "API for the store storefront (store-web) and admin dashboard (store-admin).",
   },
 } as const;
@@ -143,6 +144,7 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", adminSizeGuideRoutes);
   app.route("/", adminTrackingRoutes);
   app.route("/", adminPushRoutes);
+  app.route("/", adminTermRoutes);
   app.route("/", adminStockAlertRoutes);
   app.route("/", adminAnalyticsRoutes);
   app.route("/", adminReviewRoutes);
