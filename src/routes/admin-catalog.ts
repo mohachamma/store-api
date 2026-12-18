@@ -1,6 +1,8 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
-import { canSeeCosts } from "../lib/permissions.js";
+import type { Context } from "hono";
+import { canSeeCosts, ownerScope } from "../lib/permissions.js";
+import { assertOwnProduct, assertOwnVariants } from "../lib/product-scope.js";
 import { full, I18nSchema, LocaleQuery, OptionalI18nSchema, pick, toJson, type Locale } from "../lib/i18n.js";
 import { imageUrl, toStoredPath } from "../lib/media.js";
 import { moveRow } from "../lib/reorder.js";
@@ -284,6 +286,8 @@ const ProductInput = z
     variants: z.array(VariantInput).max(60).default([]),
     /** The product's own size guide (null = the one of its category); omitted on an edit = unchanged. */
     sizeGuideId: z.string().uuid().nullable().optional(),
+    /** The team member responsible for it (`GET /admin/product-owners`; null = nobody in particular); omitted on an edit = unchanged. A member limited to their own products always gets their own products. */
+    ownerId: z.string().min(1).max(60).nullable().optional(),
   })
   .superRefine((p, ctx) => {
     const seen = new Set<string>();
@@ -310,6 +314,8 @@ const ProductDetail = z
     audience: z.enum(AUDIENCES),
     /** Own size guide (null = the category's). */
     sizeGuideId: z.string().uuid().nullable(),
+    /** Team member responsible for it (null = nobody in particular). */
+    ownerId: z.string().nullable(),
     images: z.array(z.object({ url: z.string(), color: z.string().nullable() })),
     variants: z.array(z.object({ id: z.string().uuid(), size: z.string(), color: z.string(), colorHex: z.string().nullable(), sku: z.string().nullable(), barcode: z.string().nullable(), stock: z.number().int(), price: z.number().int(), compareAtPrice: z.number().int().nullable(), costPrice: z.number().int().nullable() })),
   })
@@ -332,12 +338,14 @@ const ProductRow = z
     /** Color + size combinations with no stock left (at most 30), so the owner sees at a glance what a customer can no longer order. */
     soldOut: z.array(z.object({ color: z.string(), size: z.string() })),
     image: z.string().nullable(),
+    /** Team member responsible for it (null = nobody in particular). */
+    ownerId: z.string().nullable(),
   })
   .openapi("AdminProductRow");
 
 async function loadProduct(q: import("../lib/db.js").Query, id: string, costs = true) {
-  const p = (await q.query<{ id: string; slug: string; name: unknown; description: unknown; category_id: string; brand_id: string | null; is_published: boolean; is_new: boolean; audience: Audience; size_guide_id: string | null }>(
-    `select id, slug, name, description, category_id, brand_id, is_published, is_new, audience, size_guide_id from public.products where id = $1`, [id]))[0];
+  const p = (await q.query<{ id: string; slug: string; name: unknown; description: unknown; category_id: string; brand_id: string | null; is_published: boolean; is_new: boolean; audience: Audience; size_guide_id: string | null; owner_id: string | null }>(
+    `select id, slug, name, description, category_id, brand_id, is_published, is_new, audience, size_guide_id, owner_id from public.products where id = $1`, [id]))[0];
   if (!p) throw new ApiError(404, "not_found", "Product not found");
   const [images, variants] = await Promise.all([
     q.query<{ path: string; color: string | null }>(`select path, color from public.product_images where product_id = $1 order by sort_order, id`, [id]),
@@ -346,10 +354,21 @@ async function loadProduct(q: import("../lib/db.js").Query, id: string, costs = 
         order by coalesce(array_position(array['XXS','XS','S','M','L','XL','XXL','XXXL'], v.size), 100), v.size, v.color`, [id]),
   ]);
   return {
-    id: p.id, slug: p.slug, name: full(p.name), description: full(p.description), categoryId: p.category_id, brandId: p.brand_id, isPublished: p.is_published, isNew: p.is_new, audience: p.audience, sizeGuideId: p.size_guide_id,
+    id: p.id, slug: p.slug, name: full(p.name), description: full(p.description), categoryId: p.category_id, brandId: p.brand_id, isPublished: p.is_published, isNew: p.is_new, audience: p.audience, sizeGuideId: p.size_guide_id, ownerId: p.owner_id,
     images: images.map((i) => ({ url: imageUrl(i.path) ?? "", color: i.color })),
     variants: variants.map((v) => ({ id: v.id, size: v.size, color: v.color, colorHex: v.color_hex, sku: v.sku, barcode: v.barcode, stock: Number(v.stock), price: Number(v.price), compareAtPrice: v.compare_at_price ? Number(v.compare_at_price) : null, costPrice: !costs || v.cost_price === null ? null : Number(v.cost_price) })),
   };
+}
+
+/**
+ * The responsible member: a member limited to their own products always owns what they create and cannot hand a
+ * product to someone else; others may pick any team member (422 `unknown_owner` otherwise) or nobody.
+ */
+async function withOwner(c: Context<AppEnv>, b: z.infer<typeof ProductInput>, isNew: boolean): Promise<z.infer<typeof ProductInput>> {
+  const scope = ownerScope(c);
+  if (scope) return { ...b, ownerId: isNew ? scope : undefined };
+  if (b.ownerId && !(await c.get("admins").list()).some((u) => u.id === b.ownerId)) throw new ApiError(422, "unknown_owner", "This person is not in the team");
+  return b;
 }
 
 /** Without the finance permission cost prices are neither shown nor changed (new variants start without one). */
@@ -373,6 +392,7 @@ async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: 
       ))[0]!.id;
     }
     if (b.sizeGuideId !== undefined) await q.query(`update public.products set size_guide_id = $2 where id = $1`, [productId, b.sizeGuideId]);
+    if (b.ownerId !== undefined) await q.query(`update public.products set owner_id = $2 where id = $1`, [productId, b.ownerId]);
     // Images: replaced in the given order.
     await q.query(`delete from public.product_images where product_id = $1`, [productId]);
     for (const [i, url] of b.images.entries()) {
@@ -412,7 +432,7 @@ async function saveProduct(db: import("../lib/db.js").Db, id: string | null, b: 
 adminCatalogRoutes.openapi(
   createRoute({
     method: "get", path: "/admin/products", tags: ["Admin"], security, summary: "Products (published and drafts) with search and filters",
-    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), categoryId: z.string().uuid().optional(), status: z.enum(["published", "draft"]).optional(), audience: z.enum(AUDIENCES).optional(), limit: z.coerce.number().int().min(1).max(100).default(30), offset: z.coerce.number().int().min(0).default(0) }) },
+    request: { query: z.object({ locale: LocaleQuery, q: z.string().trim().max(80).optional(), categoryId: z.string().uuid().optional(), status: z.enum(["published", "draft"]).optional(), audience: z.enum(AUDIENCES).optional(), ownerId: z.string().min(1).max(60).optional().openapi({ description: "A team member's id, or `none` for products nobody is responsible for" }), limit: z.coerce.number().int().min(1).max(100).default(30), offset: z.coerce.number().int().min(0).default(0) }) },
     responses: { 200: json(z.object({ items: z.array(ProductRow), total: z.number().int() }).openapi("AdminProductList"), "OK"), ...errors },
   }),
   async (c) => {
@@ -422,6 +442,10 @@ adminCatalogRoutes.openapi(
     const add = (v: unknown) => (params.push(v), `$${params.length}`);
     if (f.categoryId) where.push(`p.category_id = ${add(f.categoryId)}`);
     if (f.audience) where.push(`p.audience = ${add(f.audience)}`);
+    const scope = ownerScope(c);
+    if (scope) where.push(`p.owner_id = ${add(scope)}`);
+    else if (f.ownerId === "none") where.push("p.owner_id is null");
+    else if (f.ownerId) where.push(`p.owner_id = ${add(f.ownerId)}`);
     if (f.status) where.push(f.status === "published" ? "p.is_published" : "not p.is_published");
     if (f.q) {
       const l = add(like(f.q));
@@ -430,8 +454,8 @@ adminCatalogRoutes.openapi(
     const w = where.length ? `where ${where.join(" and ")}` : "";
     const db = c.get("db");
     const [rows, count] = await Promise.all([
-      db.query<{ id: string; slug: string; name: unknown; cat: unknown; is_published: boolean; is_new: boolean; audience: Audience; price: number | null; compare: number | null; stock: number; n: number; path: string | null; sold_out: { color: string; size: string }[] }>(
-        `select p.id, p.slug, p.name, c.name as cat, p.is_published, p.is_new, p.audience, mv.price, mv.compare_at_price as compare,
+      db.query<{ id: string; slug: string; name: unknown; cat: unknown; is_published: boolean; is_new: boolean; audience: Audience; price: number | null; compare: number | null; stock: number; n: number; path: string | null; sold_out: { color: string; size: string }[]; owner_id: string | null }>(
+        `select p.id, p.slug, p.name, c.name as cat, p.owner_id, p.is_published, p.is_new, p.audience, mv.price, mv.compare_at_price as compare,
                 (select coalesce(sum(v.stock), 0)::int from public.product_variants v where v.product_id = p.id) as stock,
                 (select count(*)::int from public.product_variants v where v.product_id = p.id) as n,
                 (select coalesce(jsonb_agg(jsonb_build_object('color', x.color, 'size', x.size)), '[]'::jsonb) from (select v.color, v.size from public.product_variants v where v.product_id = p.id and v.stock = 0 order by v.color, v.size limit 30) x) as sold_out,
@@ -442,26 +466,35 @@ adminCatalogRoutes.openapi(
       db.query<{ n: number }>(`select count(*)::int as n from public.products p ${w}`, params.slice(0, params.length - 2)),
     ]);
     return c.json({
-      items: rows.map((r) => ({ id: r.id, slug: r.slug, name: pick(r.name, f.locale as Locale), categoryName: pick(r.cat, f.locale as Locale), isPublished: r.is_published, isNew: r.is_new, audience: r.audience, price: r.price === null ? null : Number(r.price), compareAtPrice: r.compare ? Number(r.compare) : null, totalStock: Number(r.stock), variantCount: Number(r.n), soldOut: r.sold_out ?? [], image: imageUrl(r.path) })),
+      items: rows.map((r) => ({ id: r.id, slug: r.slug, name: pick(r.name, f.locale as Locale), categoryName: pick(r.cat, f.locale as Locale), isPublished: r.is_published, isNew: r.is_new, audience: r.audience, price: r.price === null ? null : Number(r.price), compareAtPrice: r.compare ? Number(r.compare) : null, totalStock: Number(r.stock), variantCount: Number(r.n), soldOut: r.sold_out ?? [], image: imageUrl(r.path), ownerId: r.owner_id })),
       total: Number(count[0]?.n ?? 0),
     }, 200);
   },
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "get", path: "/admin/products/{id}", tags: ["Admin"], security, summary: "One product with all its translations, images and variants", request: { params: Id }, responses: { 200: json(ProductDetail, "OK"), ...errors } }),
-  async (c) => c.json(await loadProduct(c.get("db"), c.req.valid("param").id, canSeeCosts(c)), 200),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    await assertOwnProduct(c.get("db"), id, ownerScope(c));
+    return c.json(await loadProduct(c.get("db"), id, canSeeCosts(c)), 200);
+  },
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "post", path: "/admin/products", tags: ["Admin"], security, summary: "Create a product with its images and variants", request: { body: body(ProductInput) }, responses: { 200: json(ProductDetail, "Created"), ...errors } }),
-  async (c) => c.json(await saveProduct(c.get("db"), null, c.req.valid("json"), canSeeCosts(c)), 200),
+  async (c) => c.json(await saveProduct(c.get("db"), null, await withOwner(c, c.req.valid("json"), true), canSeeCosts(c)), 200),
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "put", path: "/admin/products/{id}", tags: ["Admin"], security, summary: "Edit a product: images and variants are synchronised with the given lists (its URL slug never changes)", request: { params: Id, body: body(ProductInput) }, responses: { 200: json(ProductDetail, "Updated"), ...errors } }),
-  async (c) => c.json(await saveProduct(c.get("db"), c.req.valid("param").id, c.req.valid("json"), canSeeCosts(c)), 200),
+  async (c) => {
+    const { id } = c.req.valid("param");
+    await assertOwnProduct(c.get("db"), id, ownerScope(c));
+    return c.json(await saveProduct(c.get("db"), id, await withOwner(c, c.req.valid("json"), false), canSeeCosts(c)), 200);
+  },
 );
 adminCatalogRoutes.openapi(
   createRoute({ method: "delete", path: "/admin/products/{id}", tags: ["Admin"], security, summary: "Delete a product (past orders keep their item snapshots)", request: { params: Id }, responses: { 200: json(Ok, "Deleted"), ...errors } }),
   async (c) => {
+    await assertOwnProduct(c.get("db"), c.req.valid("param").id, ownerScope(c));
     const r = await c.get("db").query(`delete from public.products where id = $1 returning id`, [c.req.valid("param").id]);
     if (!r.length) throw new ApiError(404, "not_found", "Product not found");
     return c.json({ ok: true as const }, 200);
@@ -475,7 +508,8 @@ adminCatalogRoutes.openapi(
   }),
   async (c) => {
     const { ids, audience } = c.req.valid("json");
-    const r = await c.get("db").query(`update public.products set audience = $2 where id = any($1::uuid[]) returning id`, [ids, audience]);
+    const scope = ownerScope(c) ?? null;
+    const r = await c.get("db").query(`update public.products set audience = $2 where id = any($1::uuid[]) and ($3::text is null or owner_id = $3) returning id`, [ids, audience, scope]);
     return c.json({ updated: r.length }, 200);
   },
 );
@@ -489,10 +523,10 @@ adminCatalogRoutes.openapi(
   async (c) => {
     const { ids, isPublished } = c.req.valid("json");
     const r = await c.get("db").query(
-      `update public.products p set is_published = $2 where p.id = any($1::uuid[])
+      `update public.products p set is_published = $2 where p.id = any($1::uuid[]) and ($3::text is null or p.owner_id = $3)
           and ($2 = false or (exists (select 1 from public.product_variants v where v.product_id = p.id) and exists (select 1 from public.product_images i where i.product_id = p.id)))
         returning p.id`,
-      [ids, isPublished],
+      [ids, isPublished, ownerScope(c) ?? null],
     );
     return c.json({ updated: r.length }, 200);
   },
@@ -517,6 +551,8 @@ adminCatalogRoutes.openapi(
     const params: unknown[] = [];
     const add = (v: unknown) => (params.push(v), `$${params.length}`);
     if (f.lowStock === "true") where.push("v.stock <= 3");
+    const scope = ownerScope(c);
+    if (scope) where.push(`p.owner_id = ${add(scope)}`);
     if (f.productId) where.push(`v.product_id = ${add(f.productId)}`);
     if (f.withoutBarcode === "true") where.push("v.barcode is null");
     if (f.categoryId)
@@ -552,6 +588,7 @@ adminCatalogRoutes.openapi(
   }),
   async (c) => {
     const { updates } = c.req.valid("json");
+    await assertOwnVariants(c.get("db"), updates.map((u) => u.variantId), ownerScope(c));
     const costs = canSeeCosts(c);
     const n = await c.get("db").tx(async (q) => {
       let count = 0;
@@ -595,7 +632,8 @@ adminCatalogRoutes.openapi(
     const clean = cleanCode(code);
     if (!clean) throw new ApiError(404, "unknown_code", "No product has this code");
     const db = c.get("db");
-    const r = (await db.query<VRow>(`${V_SELECT} where v.barcode = $1 or upper(v.sku) = $1 order by (v.barcode = $1) desc nulls last limit 1`, [clean]))[0];
+    const scope = ownerScope(c) ?? null;
+    const r = (await db.query<VRow>(`${V_SELECT} where (v.barcode = $1 or upper(v.sku) = $1) and ($2::text is null or p.owner_id = $2) order by (v.barcode = $1) desc nulls last limit 1`, [clean, scope]))[0];
     if (!r) throw new ApiError(404, "unknown_code", "No product has this code");
     return c.json(vOut(r, locale as Locale, canSeeCosts(c)), 200);
   },
@@ -613,6 +651,7 @@ adminCatalogRoutes.openapi(
     // The same variant scanned in two lines counts once with the sum.
     const sum = new Map<string, number>();
     for (const i of items) sum.set(i.variantId, (sum.get(i.variantId) ?? 0) + i.quantity);
+    await assertOwnVariants(c.get("db"), [...sum.keys()], ownerScope(c));
     const out = await c.get("db").tx(async (q) => {
       const res: { variantId: string; stock: number }[] = [];
       for (const [id, n] of sum) {
@@ -659,6 +698,7 @@ adminCatalogRoutes.openapi(
       if (seen.has(i.variantId)) throw new ApiError(422, "duplicate_variant", "The same variant is listed twice");
       seen.add(i.variantId);
     }
+    await assertOwnVariants(c.get("db"), [...seen], ownerScope(c));
     const out = await c.get("db").tx(async (q) => {
       const res: { variantId: string; stock: number; difference: number }[] = [];
       for (const i of items) {
@@ -696,6 +736,7 @@ adminCatalogRoutes.openapi(
     const code = raw === null || raw === "" ? null : cleanCode(raw);
     if (raw && !code) throw new ApiError(422, "invalid_barcode", "A barcode is 4 to 32 letters, digits, dots, dashes or underscores");
     const db = c.get("db");
+    await assertOwnVariants(db, [id], ownerScope(c));
     if (code) {
       const other = await db.query(`select 1 from public.product_variants where barcode = $1 and id <> $2`, [code, id]);
       if (other.length) throw new ApiError(409, "barcode_taken", "This barcode already belongs to another product", { barcode: code });
@@ -716,6 +757,7 @@ adminCatalogRoutes.openapi(
   }),
   async (c) => {
     const ids = [...new Set(c.req.valid("json").variantIds)];
+    await assertOwnVariants(c.get("db"), ids, ownerScope(c));
     const items = await c.get("db").tx(async (q) => {
       const rows = await q.query<{ id: string; barcode: string | null }>(`select id, barcode from public.product_variants where id = any($1::uuid[]) for update`, [ids]);
       if (rows.length !== ids.length) throw new ApiError(404, "not_found", "A variant does not exist");

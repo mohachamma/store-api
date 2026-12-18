@@ -86,15 +86,20 @@ export function webPushSender(): PushSender {
 
 type Row = { id: string; user_id: string; endpoint: string; p256dh: string; auth: string; locale: "ar" | "fr" };
 
+/** A limited member's part of an order: the pieces and amount of their own products in it. */
+export type OwnPart = { units: number; amount: number };
+
 /**
  * Sends a message to the team members who have `permission` (or to one member), in each device's language.
+ * With `orderId`, members limited to their own products get it only when the order holds one of their products,
+ * and `message` receives their own part (pieces + amount) instead of the whole order.
  * Never throws: a notification must never break an order. Dead subscriptions are removed.
  */
 export async function notifyTeam(
   db: Query,
   sender: PushSender,
-  message: (locale: "ar" | "fr") => PushMessage,
-  who: { permission: Permission } | { userId: string },
+  message: (locale: "ar" | "fr", own?: OwnPart) => PushMessage,
+  who: { permission: Permission; orderId?: string } | { userId: string },
 ): Promise<{ sent: number; failed: number }> {
   try {
     if (!sender.publicKey) return { sent: 0, failed: 0 };
@@ -104,11 +109,24 @@ export async function notifyTeam(
         : `select id, user_id, endpoint, p256dh, auth, locale from public.admin_push_subscriptions`,
       "userId" in who ? [who.userId] : [],
     );
+    const parts = new Map<string, OwnPart>();
     if ("permission" in who && rows.length) {
       const access = await accessMap(db, [...new Set(rows.map((r) => r.user_id))]);
       rows = rows.filter((r) => access.get(r.user_id)?.permissions.includes(who.permission));
+      const limited = [...new Set(rows.filter((r) => access.get(r.user_id)?.ownProductsOnly).map((r) => r.user_id))];
+      if (limited.length && who.orderId) {
+        const own = await db.query<{ owner_id: string; units: number; amount: number }>(
+          `select p.owner_id, sum(i.quantity)::int as units, sum(i.line_total)::int as amount
+             from public.order_items i join public.product_variants v on v.id = i.variant_id join public.products p on p.id = v.product_id
+            where i.order_id = $1 and p.owner_id = any($2::text[]) group by p.owner_id`,
+          [who.orderId, limited],
+        );
+        for (const o of own) parts.set(o.owner_id, { units: Number(o.units), amount: Number(o.amount) });
+      }
+      // Limited members hear only about orders with their products.
+      rows = rows.filter((r) => !access.get(r.user_id)?.ownProductsOnly || parts.has(r.user_id));
     }
-    const results = await Promise.all(rows.slice(0, 50).map(async (r) => ({ r, res: await sender.send({ endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth } }, message(r.locale)) })));
+    const results = await Promise.all(rows.slice(0, 50).map(async (r) => ({ r, res: await sender.send({ endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth } }, message(r.locale, parts.get(r.user_id))) })));
     const gone = results.filter((x) => !x.res.ok && x.res.gone).map((x) => x.r.id);
     const ok = results.filter((x) => x.res.ok).map((x) => x.r.id);
     if (gone.length) await db.query(`delete from public.admin_push_subscriptions where id = any($1::uuid[])`, [gone]);

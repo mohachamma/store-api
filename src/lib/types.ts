@@ -12,4 +12,4 @@ export interface ImageStorage {
 }
 
 /** Hono context shared by all routes. */
-export type AppEnv = { Variables: { db: Db; storage: ImageStorage; delivery: Record<string, DeliveryProvider>; payment: PaymentProvider; admins: AdminDirectory; passwords: PasswordChecker; push: PushSender; adminId?: string; perms?: ReadonlySet<Permission>; userId?: string; userEmail?: string } };
+export type AppEnv = { Variables: { db: Db; storage: ImageStorage; delivery: Record<string, DeliveryProvider>; payment: PaymentProvider; admins: AdminDirectory; passwords: PasswordChecker; push: PushSender; adminId?: string; perms?: ReadonlySet<Permission>; ownerScope?: string; userId?: string; userEmail?: string } };

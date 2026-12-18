@@ -3,6 +3,8 @@ import { getActiveProviderId } from "../lib/delivery/index.js";
 import { syncTracking } from "../lib/tracking.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import type { AppEnv } from "../lib/types.js";
+import { ownerScope } from "../lib/permissions.js";
+import { assertOwnOrder } from "../lib/product-scope.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
 const body = <T extends z.ZodTypeAny>(schema: T) => ({ required: true, content: { "application/json": { schema } } });
@@ -110,6 +112,7 @@ adminDeliveryRoutes.openapi(
   async (c) => {
     const { id } = c.req.valid("param");
     const db = c.get("db");
+    await assertOwnOrder(db, id, ownerScope(c));
     const o = (await db.query<{ id: string; status: string; delivery_company: string | null; tracking_number: string | null }>(`select id, status, delivery_company, tracking_number from public.orders where id = $1`, [id]))[0];
     if (!o) throw new ApiError(404, "not_found", "Order not found");
     const p = o.delivery_company ? c.get("delivery")[o.delivery_company] : undefined;

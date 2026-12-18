@@ -20,6 +20,8 @@ import { loadMessages, orderPageUrl, render, waLink } from "../lib/whatsapp.js";
 import { getEnv } from "../env.js";
 import { MAX_PENDING_HOURS, MIN_PENDING_HOURS, pendingHours, releaseExpiredOrders, resetExpiryClock } from "../lib/pending-orders.js";
 import type { AppEnv } from "../lib/types.js";
+import { ownerScope } from "../lib/permissions.js";
+import { assertOwnOrder, assertOwnProduct, itemIsOwn, orderHasOwnItem } from "../lib/product-scope.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
 const body = <T extends z.ZodTypeAny>(schema: T) => ({ required: true, content: { "application/json": { schema } } });
@@ -101,9 +103,13 @@ const rowOut = (r: Row, locale: Locale, risk: Awaited<ReturnType<typeof risksFor
   buyerRisk: risk.get(r.id) ?? null,
   ad: r.ad_source || r.ad_medium || r.ad_campaign || r.ad_content ? { source: r.ad_source, medium: r.ad_medium, campaign: r.ad_campaign, content: r.ad_content } : null,
 });
-const BASE_SELECT = `
-  select o.id, o.order_number, o.status, o.payment_method, o.payment_status, o.delivery_type, o.wilaya_code, w.name_ar, w.name_fr, o.total,
-         (select coalesce(sum(i.quantity), 0)::int from public.order_items i where i.order_id = o.id) as item_count,
+/**
+ * With `scopeParam` (a member limited to their own products): total and item count are those of their own lines only.
+ */
+const baseSelect = (scopeParam?: string) => `
+  select o.id, o.order_number, o.status, o.payment_method, o.payment_status, o.delivery_type, o.wilaya_code, w.name_ar, w.name_fr,
+         ${scopeParam ? `(select coalesce(sum(i.line_total), 0)::int from public.order_items i where i.order_id = o.id and ${itemIsOwn("i", scopeParam)})` : "o.total"} as total,
+         (select coalesce(sum(i.quantity), 0)::int from public.order_items i where i.order_id = o.id${scopeParam ? ` and ${itemIsOwn("i", scopeParam)}` : ""}) as item_count,
          o.tracking_number, o.created_at, o.customer_name, o.customer_phone, o.ad_source, o.ad_medium, o.ad_campaign, o.ad_content, o.phone_key
     from public.orders o join public.wilayas w on w.code = o.wilaya_code`;
 
@@ -138,6 +144,9 @@ adminOrderRoutes.openapi(
     const where: string[] = [];
     const params: unknown[] = [];
     const add = (v: unknown) => (params.push(v), `$${params.length}`);
+    const scope = ownerScope(c);
+    const scopeParam = scope ? add(scope) : undefined;
+    if (scopeParam) where.push(orderHasOwnItem("o", scopeParam));
     if (f.status) where.push(`o.status = ${add(f.status)}`);
     if (f.wilayaCode) where.push(`o.wilaya_code = ${add(f.wilayaCode)}`);
     if (f.paymentMethod) where.push(`o.payment_method = ${add(f.paymentMethod)}`);
@@ -151,16 +160,18 @@ adminOrderRoutes.openapi(
     const w = where.length ? `where ${where.join(" and ")}` : "";
     const db = c.get("db");
     const [rows, count] = await Promise.all([
-      db.query<Row>(`${BASE_SELECT} ${w} order by o.created_at desc, o.id limit ${add(f.limit)} offset ${add(f.offset)}`, params),
+      db.query<Row>(`${baseSelect(scopeParam)} ${w} order by o.created_at desc, o.id limit ${add(f.limit)} offset ${add(f.offset)}`, params),
       db.query<{ n: number }>(`select count(*)::int as n from public.orders o ${w}`, params.slice(0, params.length - 2)),
     ]);
     const risks = await risksFor(db, rows);
-    return c.json({ items: rows.map((r) => rowOut(r, f.locale, risks)), total: Number(count[0]?.n ?? 0) }, 200);
+    return c.json({ items: rows.map((r) => ({ ...rowOut(r, f.locale, risks), ...(scope ? { ad: null } : {}) })), total: Number(count[0]?.n ?? 0) }, 200);
   },
 );
 
-async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id: string, locale: Locale, whatsappTrackingUrl: string | null = null) {
+/** With `scope` (a member limited to their own products): only their lines, and totals of those lines (no shipping, discounts or ad data). */
+async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id: string, locale: Locale, whatsappTrackingUrl: string | null = null, scope?: string) {
   const db = c.get("db");
+  await assertOwnOrder(db, id, scope);
   const r = (await db.query<Row & { public_token: string; order_locale: Locale; subtotal: number; shipping_fee: number; discount_total: number; look_discount: number; ad_match: unknown; ad_events: AdEvents | null; look_bundles: { name: string | null; percent: number; sets: number; amount: number }[] | null; code: string | null; delivery_company: string | null; delivery_status: string | null; confirmed_at: unknown; address: string | null; commune_ar: string | null; commune_fr: string | null; daira_ar: string | null; daira_fr: string | null }>(
     `select o.id, o.order_number, o.status, o.payment_method, o.payment_status, o.delivery_type, o.wilaya_code, w.name_ar, w.name_fr, o.total,
             (select coalesce(sum(i.quantity), 0)::int from public.order_items i where i.order_id = o.id) as item_count,
@@ -174,12 +185,12 @@ async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id
   ))[0];
   if (!r) throw new ApiError(404, "not_found", "Order not found");
   const items = await db.query<{ id: string; product_name: string; size: string; color: string; unit_price: number; quantity: number; line_total: number }>(
-    `select id, product_name, size, color, unit_price, quantity, line_total from public.order_items where order_id = $1 order by id`,
-    [id],
+    `select i.id, i.product_name, i.size, i.color, i.unit_price, i.quantity, i.line_total from public.order_items i where i.order_id = $1${scope ? ` and ${itemIsOwn("i", "$2")}` : ""} order by i.id`,
+    scope ? [id, scope] : [id],
   );
   const pending = r.status === "pending" && r.customer_phone;
   const ask = pending ? render((await loadMessages(db)).ask[r.order_locale], { name: r.customer_name, number: r.order_number, link: orderPageUrl(getEnv().WEB_ORIGIN[0], r.order_locale, Number(r.order_number), r.public_token), total: `${Number(r.total)} ${r.order_locale === "ar" ? "دج" : "DA"}` }) : "";
-  return {
+  const detail = {
     ...rowOut(r, locale),
     subtotal: Number(r.subtotal), shippingFee: Number(r.shipping_fee), discountTotal: Number(r.discount_total), lookDiscount: Number(r.look_discount), adEvents: adEventsOut(r.ad_match === true, r.ad_events), looks: (r.look_bundles ?? []).map((b) => ({ name: b.name ?? null, percent: Number(b.percent), sets: Number(b.sets), amount: Number(b.amount) })), discountCode: r.code,
     autoCancelAt: r.status === "pending" && r.payment_status !== "paid" ? new Date(new Date(String(iso(r.created_at))).getTime() + (await pendingHours(db)) * 3_600_000).toISOString() : null,
@@ -193,6 +204,13 @@ async function loadDetail(c: { get: (k: "db") => import("../lib/db.js").Db }, id
       : null,
     buyer: await buyerHistory(db, id),
     whatsappTrackingUrl,
+  };
+  if (!scope) return detail;
+  const own = items.reduce((n, i) => n + Number(i.line_total), 0);
+  return {
+    ...detail,
+    total: own, subtotal: own, itemCount: items.reduce((n, i) => n + Number(i.quantity), 0),
+    shippingFee: 0, discountTotal: 0, lookDiscount: 0, looks: [], discountCode: null, ad: null, adEvents: null,
   };
 }
 
@@ -209,7 +227,7 @@ const LocaleOnly = z.object({ locale: LocaleQuery });
 
 adminOrderRoutes.openapi(
   createRoute({ method: "get", path: "/admin/orders/{id}", tags: ["Admin"], security, summary: "One order with its items (and the customer's contact details while it is pending)", request: { params: IdParam, query: LocaleOnly }, responses: { 200: json(OrderDetail, "OK"), ...errors } }),
-  async (c) => c.json(await loadDetail(c, c.req.valid("param").id, c.req.valid("query").locale), 200),
+  async (c) => c.json(await loadDetail(c, c.req.valid("param").id, c.req.valid("query").locale, null, ownerScope(c)), 200),
 );
 
 adminOrderRoutes.openapi(
@@ -227,6 +245,7 @@ adminOrderRoutes.openapi(
     const b = c.req.valid("json");
     const db = c.get("db");
     if (!(await db.query(`select 1 from public.orders where id = $1`, [id])).length) throw new ApiError(404, "not_found", "Order not found");
+    await assertOwnOrder(db, id, ownerScope(c));
 
     let company = b.company;
     let tracking = b.trackingNumber;
@@ -274,13 +293,13 @@ adminOrderRoutes.openapi(
         throw e;
       }
       await sendPurchase(db, id, "confirmed");
-      return c.json(await loadDetail(c, id, c.req.valid("query").locale, trackingUrl), 200);
+      return c.json(await loadDetail(c, id, c.req.valid("query").locale, trackingUrl, ownerScope(c)), 200);
     }
     // Manual tracking number: saved and personal data erased atomically in the database function.
     const trackingUrl = await trackingWhatsapp(db, id, tracking, company);
     await db.query(`select public.confirm_order($1, $2, $3, $4)`, [id, company, tracking, status]);
     await sendPurchase(db, id, "confirmed");
-    return c.json(await loadDetail(c, id, c.req.valid("query").locale, trackingUrl), 200);
+    return c.json(await loadDetail(c, id, c.req.valid("query").locale, trackingUrl, ownerScope(c)), 200);
   },
 );
 
@@ -300,6 +319,7 @@ adminOrderRoutes.openapi(
     const { id } = c.req.valid("param");
     const { status } = c.req.valid("json");
     const db = c.get("db");
+    await assertOwnOrder(db, id, ownerScope(c));
     await db.tx(async (q) => {
       const cur = (await q.query<{ status: string }>(`select status from public.orders where id = $1 for update`, [id]))[0];
       if (!cur) throw new ApiError(404, "not_found", "Order not found");
@@ -311,7 +331,7 @@ adminOrderRoutes.openapi(
       }
     });
     if (status === "delivered") await sendPurchase(db, id, "delivered");
-    return c.json(await loadDetail(c, id, c.req.valid("query").locale), 200);
+    return c.json(await loadDetail(c, id, c.req.valid("query").locale, null, ownerScope(c)), 200);
   },
 );
 
@@ -374,28 +394,38 @@ adminOrderRoutes.openapi(
     const TZ = "Africa/Algiers";
     const day = `date_trunc('day', now() at time zone '${TZ}') at time zone '${TZ}'`;
     const live = `o.status not in ('cancelled', 'returned')`;
+    // A member limited to their own products: only orders holding one of them, counted at the value of their own lines.
+    const scope = ownerScope(c);
+    const args = scope ? [scope] : [];
+    const src = scope
+      ? `(select o.id, o.status, o.created_at, (select coalesce(sum(i.line_total), 0) from public.order_items i where i.order_id = o.id and ${itemIsOwn("i", "$1")}) as total
+            from public.orders o where ${orderHasOwnItem("o", "$1")}) o`
+      : "public.orders o";
     const [totals, daily, byStatus, top, low] = await Promise.all([
       db.query<{ new_today: number; today: number; week: number; month: number }>(
         `select count(*) filter (where o.created_at >= ${day})::int as new_today,
                 coalesce(sum(o.total) filter (where ${live} and o.created_at >= ${day}), 0)::int as today,
                 coalesce(sum(o.total) filter (where ${live} and o.created_at >= ${day} - interval '6 days'), 0)::int as week,
                 coalesce(sum(o.total) filter (where ${live} and o.created_at >= date_trunc('month', now() at time zone '${TZ}') at time zone '${TZ}'), 0)::int as month
-           from public.orders o`,
+           from ${src}`,
+        args,
       ),
       db.query<{ total: number }>(
         `select coalesce(sum(o.total) filter (where ${live}), 0)::int as total
            from generate_series(6, 0, -1) as g(n)
-           left join public.orders o on o.created_at >= ${day} - make_interval(days => g.n) and o.created_at < ${day} - make_interval(days => g.n) + interval '1 day'
+           left join ${src} on o.created_at >= ${day} - make_interval(days => g.n) and o.created_at < ${day} - make_interval(days => g.n) + interval '1 day'
           group by g.n order by g.n desc`,
+        args,
       ),
-      db.query<{ status: string; n: number }>(`select status, count(*)::int as n from public.orders group by status`),
-      want("topProducts") ? topProductsQuery(db, 5) : Promise.resolve([]),
+      db.query<{ status: string; n: number }>(`select o.status, count(*)::int as n from ${src} group by o.status`, args),
+      want("topProducts") ? topProductsQuery(db, 5, scope) : Promise.resolve([]),
       want("lowStock")
         ? db.query<{ id: string; name: unknown; size: string; color: string; stock: number; image_path: string | null }>(
             `select v.id, p.name, v.size, v.color, v.stock, img.path as image_path
                from public.product_variants v join public.products p on p.id = v.product_id and p.is_published
                left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
-              where v.stock <= ${LOW_STOCK} order by v.stock, p.name->>'ar' limit 8`,
+              where v.stock <= ${LOW_STOCK}${scope ? " and p.owner_id = $1" : ""} order by v.stock, p.name->>'ar' limit 8`,
+            args,
           )
         : Promise.resolve([]),
     ]);
@@ -420,14 +450,15 @@ const LOW_STOCK = 3;
 type Db = AppEnv["Variables"]["db"];
 
 /** Best sellers of the last 30 days (by units), live orders only. */
-function topProductsQuery(db: Db, limit: number) {
+function topProductsQuery(db: Db, limit: number, scope?: string) {
   return db.query<{ id: string; name: unknown; image_path: string | null; units: number; revenue: number }>(
     `select p.id, p.name, img.path as image_path, sum(i.quantity)::int as units, sum(i.line_total)::int as revenue
        from public.order_items i
        join public.orders o on o.id = i.order_id and o.status not in ('cancelled', 'returned') and o.created_at >= now() - interval '30 days'
-       join public.product_variants v on v.id = i.variant_id join public.products p on p.id = v.product_id
+       join public.product_variants v on v.id = i.variant_id join public.products p on p.id = v.product_id${scope ? " and p.owner_id = $1" : ""}
        left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
       group by p.id, p.name, img.path order by units desc, revenue desc limit ${Number(limit)}`,
+    scope ? [scope] : [],
   );
 }
 
@@ -442,7 +473,7 @@ adminOrderRoutes.openapi(
   }),
   async (c) => {
     const { locale, limit } = c.req.valid("query");
-    const rows = await topProductsQuery(c.get("db"), limit);
+    const rows = await topProductsQuery(c.get("db"), limit, ownerScope(c));
     return c.json(rows.map((p) => ({ id: p.id, name: pick(p.name, locale), image: imageUrl(p.image_path) ?? "", unitsSold: Number(p.units), revenue: Number(p.revenue) })), 200);
   },
 );
@@ -465,9 +496,9 @@ adminOrderRoutes.openapi(
               count(*)::int as low, count(*) filter (where v.stock = 0)::int as out, min(v.stock)::int as min
          from public.product_variants v join public.products p on p.id = v.product_id and p.is_published
          left join lateral (select path from public.product_images where product_id = p.id order by sort_order, id limit 1) img on true
-        where v.stock <= ${LOW_STOCK}
+        where v.stock <= ${LOW_STOCK} and ($2::text is null or p.owner_id = $2)
         group by p.id, p.name, img.path order by min(v.stock), count(*) desc, p.name->>'ar' limit $1`,
-      [limit],
+      [limit, ownerScope(c) ?? null],
     );
     return c.json(rows.map((r) => ({ productId: r.id, name: pick(r.name, locale), image: imageUrl(r.image_path) ?? "", lowVariants: Number(r.low), soldOutVariants: Number(r.out), minStock: Number(r.min) })), 200);
   },
@@ -482,6 +513,7 @@ adminOrderRoutes.openapi(
   }),
   async (c) => {
     const { productId } = c.req.valid("param");
+    await assertOwnProduct(c.get("db"), productId, ownerScope(c));
     const rows = await c.get("db").query<{ id: string; color: string; size: string; stock: number }>(
       `select v.id, v.color, v.size, v.stock from public.product_variants v where v.product_id = $1
         order by lower(v.color), coalesce(array_position(array['XXS','XS','S','M','L','XL','XXL','XXXL'], v.size), 100), v.size`,
@@ -506,14 +538,19 @@ adminOrderRoutes.openapi(
   createRoute({ method: "get", path: "/admin/events", tags: ["Admin"], security, summary: "Latest notifications (new orders) and the unread count", responses: { 200: json(EventsOut, "OK"), ...errors } }),
   async (c) => {
     const db = c.get("db");
+    // A member limited to their own products: only orders holding one of them, without the order total.
+    const scope = ownerScope(c);
+    const only = scope ? `where exists (select 1 from public.orders o where o.id = e.order_id and ${orderHasOwnItem("o", "$1")})` : "";
+    const args = scope ? [scope] : [];
     const [rows, unread] = await Promise.all([
       db.query<{ id: string; type: string; order_id: string | null; payload: { order_number?: number; total?: number }; created_at: unknown; read_at: unknown }>(
-        `select id, type, order_id, payload, created_at, read_at from public.admin_events order by id desc limit 30`,
+        `select e.id, e.type, e.order_id, e.payload, e.created_at, e.read_at from public.admin_events e ${only} order by e.id desc limit 30`,
+        args,
       ),
-      db.query<{ n: number }>(`select count(*)::int as n from public.admin_events where read_at is null`),
+      db.query<{ n: number }>(`select count(*)::int as n from public.admin_events e ${only ? `${only} and` : "where"} e.read_at is null`, args),
     ]);
     return c.json(
-      { unreadCount: Number(unread[0]?.n ?? 0), items: rows.map((e) => ({ id: Number(e.id), type: e.type, orderId: e.order_id, orderNumber: e.payload.order_number ?? null, total: e.payload.total ?? null, createdAt: iso(e.created_at)!, read: Boolean(e.read_at) })) },
+      { unreadCount: Number(unread[0]?.n ?? 0), items: rows.map((e) => ({ id: Number(e.id), type: e.type, orderId: e.order_id, orderNumber: e.payload.order_number ?? null, total: scope ? null : (e.payload.total ?? null), createdAt: iso(e.created_at)!, read: Boolean(e.read_at) })) },
       200,
     );
   },
@@ -522,7 +559,9 @@ adminOrderRoutes.openapi(
 adminOrderRoutes.openapi(
   createRoute({ method: "post", path: "/admin/events/read", tags: ["Admin"], security, summary: "Mark all notifications as read", responses: { 200: json(z.object({ ok: z.literal(true) }), "OK"), ...errors } }),
   async (c) => {
-    await c.get("db").query(`update public.admin_events set read_at = now() where read_at is null`);
+    const scope = ownerScope(c);
+    if (scope) await c.get("db").query(`update public.admin_events e set read_at = now() where e.read_at is null and exists (select 1 from public.orders o where o.id = e.order_id and ${orderHasOwnItem("o", "$1")})`, [scope]);
+    else await c.get("db").query(`update public.admin_events set read_at = now() where read_at is null`);
     return c.json({ ok: true as const }, 200);
   },
 );
