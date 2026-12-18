@@ -12,12 +12,16 @@ const security = [{ bearerAuth: [] }];
 const PermissionSchema = z.enum(PERMISSIONS).openapi("AdminPermission");
 const RoleSchema = z.enum(ROLES).openapi("AdminRole");
 const TeamMember = z
-  .object({ id: z.string(), email: z.string(), createdAt: z.string().nullable(), lastSignInAt: z.string().nullable(), isYou: z.boolean(), role: RoleSchema, permissions: z.array(PermissionSchema) })
+  .object({ id: z.string(), email: z.string(), createdAt: z.string().nullable(), lastSignInAt: z.string().nullable(), isYou: z.boolean(), role: RoleSchema, permissions: z.array(PermissionSchema), ownProductsOnly: z.boolean() })
   .openapi("TeamMember");
+/** Sees only the products assigned to them (and only their own lines in orders). Ignored for owners. */
+const OwnProductsOnly = z.boolean().openapi({ description: "Limit the member to the products assigned to them: they see only those products, and only their own lines in orders (with the customer's contact while pending). Always false for an owner." });
 const AccessInput = z.object({
   /** A ready-made role, or "custom" with its own list. A ready-made role always gets exactly its preset. */
   role: RoleSchema,
   permissions: z.array(PermissionSchema).max(PERMISSIONS.length).optional(),
+  /** Omitted = unchanged. */
+  ownProductsOnly: OwnProductsOnly.optional(),
 });
 
 /** 8–72 characters (bcrypt reads at most 72 bytes). */
@@ -53,22 +57,25 @@ adminTeamRoutes.openapi(
           password: Password.optional(),
           role: RoleSchema.default("orders"),
           permissions: z.array(PermissionSchema).max(PERMISSIONS.length).optional(),
+          ownProductsOnly: OwnProductsOnly.default(false),
         }),
       ),
     },
     responses: { 201: json(TeamMember, "Created or invited"), ...errors },
   }),
   async (c) => {
-    const { email, password, role, permissions } = c.req.valid("json");
+    const { email, password, role, permissions, ownProductsOnly } = c.req.valid("json");
     const admins = c.get("admins");
     const already = (await admins.list()).find((u) => u.email.toLowerCase() === email);
     if (already) throw new ApiError(409, "already_member", "This person is already in the team");
-    const access = normalizeAccess(role, permissions);
+    const access = { ...normalizeAccess(role, permissions), ownProductsOnly: false };
+    access.ownProductsOnly = access.role !== "owner" && ownProductsOnly;
     if (password) await refuseLeakedPassword(c.get("passwords"), password);
     const u = password ? await admins.create(email, password) : await admins.invite(email);
     await c.get("db").query(
-      `insert into public.admin_permissions (user_id, role, permissions) values ($1, $2, $3) on conflict (user_id) do update set role = excluded.role, permissions = excluded.permissions`,
-      [u.id, access.role, access.permissions],
+      `insert into public.admin_permissions (user_id, role, permissions, own_products_only) values ($1, $2, $3, $4)
+         on conflict (user_id) do update set role = excluded.role, permissions = excluded.permissions, own_products_only = excluded.own_products_only`,
+      [u.id, access.role, access.permissions, access.ownProductsOnly],
     );
     return c.json({ ...u, isYou: u.id === c.get("adminId"), ...access }, 201);
   },
@@ -97,9 +104,12 @@ adminTeamRoutes.openapi(
     // Keep a row with NO permissions (never delete it): the person's current sign-in still says "admin" until it expires,
     // and a member without a row counts as an owner (the admins from before team permissions).
     await c.get("db").query(
-      `insert into public.admin_permissions (user_id, role, permissions) values ($1, 'custom', '{}') on conflict (user_id) do update set role = 'custom', permissions = '{}'`,
+      `insert into public.admin_permissions (user_id, role, permissions, own_products_only) values ($1, 'custom', '{}', false)
+         on conflict (user_id) do update set role = 'custom', permissions = '{}', own_products_only = false`,
       [id],
     );
+    // Their products go back to "nobody in particular".
+    await c.get("db").query(`update public.products set owner_id = null where owner_id = $1`, [id]);
     // No more new-order notifications on their devices.
     await c.get("db").query(`delete from public.admin_push_subscriptions where user_id = $1`, [id]);
     return c.json({ ok: true as const }, 200);
@@ -118,19 +128,21 @@ adminTeamRoutes.openapi(
   }),
   async (c) => {
     const { id } = c.req.valid("param");
-    const { role, permissions } = c.req.valid("json");
+    const { role, permissions, ownProductsOnly } = c.req.valid("json");
     if (id === c.get("adminId")) throw new ApiError(409, "own_access", "You cannot change your own access");
     const list = await c.get("admins").list();
     const member = list.find((u) => u.id === id);
     if (!member) throw new ApiError(404, "not_found", "This person is not in the team");
-    const next = normalizeAccess(role, permissions);
     const db = c.get("db");
     const access = await accessMap(db, list.map((u) => u.id));
+    const base = normalizeAccess(role, permissions);
+    const next: Access = { ...base, ownProductsOnly: base.role !== "owner" && (ownProductsOnly ?? access.get(id)?.ownProductsOnly ?? false) };
     access.set(id, next);
     if (managers(list, access).length === 0) throw new ApiError(409, "last_manager", "Someone must keep the right to manage the team");
     await db.query(
-      `insert into public.admin_permissions (user_id, role, permissions) values ($1, $2, $3) on conflict (user_id) do update set role = excluded.role, permissions = excluded.permissions`,
-      [id, next.role, next.permissions],
+      `insert into public.admin_permissions (user_id, role, permissions, own_products_only) values ($1, $2, $3, $4)
+         on conflict (user_id) do update set role = excluded.role, permissions = excluded.permissions, own_products_only = excluded.own_products_only`,
+      [id, next.role, next.permissions, next.ownProductsOnly],
     );
     return c.json({ ...member, isYou: false, ...next }, 200);
   },
@@ -168,10 +180,32 @@ adminTeamRoutes.openapi(
     tags: ["Admin"],
     security,
     summary: "The signed-in member's role and permissions (the dashboard hides what they may not open)",
-    responses: { 200: json(z.object({ id: z.string(), role: RoleSchema, permissions: z.array(PermissionSchema) }).openapi("AdminMe"), "OK"), ...errors },
+    responses: { 200: json(z.object({ id: z.string(), role: RoleSchema, permissions: z.array(PermissionSchema), ownProductsOnly: z.boolean() }).openapi("AdminMe"), "OK"), ...errors },
   }),
   async (c) => {
     const id = c.get("adminId") ?? "";
     return c.json({ id, ...(await accessOf(c.get("db"), id)) }, 200);
+  },
+);
+
+const ProductOwner = z.object({ id: z.string(), email: z.string(), ownProductsOnly: z.boolean() }).openapi("ProductOwner");
+
+adminTeamRoutes.openapi(
+  createRoute({
+    method: "get",
+    path: "/admin/product-owners",
+    tags: ["Admin"],
+    security,
+    summary: "Team members a product can be assigned to (the product form's \"responsible\" list): everyone who can open the dashboard, members limited to their own products first",
+    responses: { 200: json(z.array(ProductOwner), "OK"), ...errors },
+  }),
+  async (c) => {
+    const list = await c.get("admins").list();
+    const access = await accessMap(c.get("db"), list.map((u) => u.id));
+    const out = list
+      .filter((u) => (access.get(u.id)?.permissions.length ?? 0) > 0)
+      .map((u) => ({ id: u.id, email: u.email, ownProductsOnly: access.get(u.id)?.ownProductsOnly ?? false }))
+      .sort((a, b) => Number(b.ownProductsOnly) - Number(a.ownProductsOnly) || a.email.localeCompare(b.email));
+    return c.json(out, 200);
   },
 );

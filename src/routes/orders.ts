@@ -236,15 +236,19 @@ orderRoutes.openapi(
     await sendPurchase(db, r.orderId, "placed");
     // Notification on the phones of the team members who handle orders (no customer data in it).
     const units = b.items.reduce((n, i) => n + i.quantity, 0);
-    const amount = String(r.quote.total).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+    const fmt = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
     await notifyTeam(
       db,
       c.get("push"),
-      (l) =>
-        l === "fr"
-          ? { title: `Nouvelle commande #${r.orderNumber}`, body: `${units} article${units > 1 ? "s" : ""} · ${amount} DA${b.paymentMethod === "chargily" ? " · carte" : ""}`, url: `/orders/${r.orderId}`, tag: `order-${r.orderNumber}` }
-          : { title: `طلب جديد #${r.orderNumber}`, body: `${units} قطعة · ${amount} دج${b.paymentMethod === "chargily" ? " · بطاقة" : ""}`, url: `/orders/${r.orderId}`, tag: `order-${r.orderNumber}` },
-      { permission: "orders" },
+      // A member limited to their own products sees only their pieces and their amount.
+      (l, own) => {
+        const n = own?.units ?? units;
+        const amount = fmt(own?.amount ?? r.quote.total);
+        return l === "fr"
+          ? { title: `Nouvelle commande #${r.orderNumber}`, body: `${n} article${n > 1 ? "s" : ""} · ${amount} DA${b.paymentMethod === "chargily" ? " · carte" : ""}`, url: `/orders/${r.orderId}`, tag: `order-${r.orderNumber}` }
+          : { title: `طلب جديد #${r.orderNumber}`, body: `${n} قطعة · ${amount} دج${b.paymentMethod === "chargily" ? " · بطاقة" : ""}`, url: `/orders/${r.orderId}`, tag: `order-${r.orderNumber}` };
+      },
+      { permission: "orders", orderId: r.orderId },
     );
     return c.json(
       { orderNumber: r.orderNumber, token: r.token, status: "pending" as const, paymentMethod: b.paymentMethod, checkoutUrl, subtotal: r.quote.subtotal, shippingFee: r.quote.shippingFee, discountTotal: r.quote.discountTotal, total: r.quote.total },
