@@ -254,13 +254,13 @@ adminOrderRoutes.openapi(
       const provider = c.get("delivery")[await getActiveProviderId(db)];
       if (!provider || provider.id === "manual") throw new ApiError(422, "tracking_required", "Enter the tracking number (no delivery company is set up)");
       if (!provider.configured()) throw new ApiError(409, "delivery_not_configured", `${provider.name} keys are not set on the server yet`);
-      const o = (await db.query<{ status: string; order_number: string; delivery_type: "home" | "desk"; total: number; payment_status: string; customer_name: string | null; customer_phone: string | null; address: string | null; wilaya_fr: string; commune_fr: string | null }>(
-        `select o.status, o.order_number, o.delivery_type, o.total, o.payment_status, o.customer_name, o.customer_phone, o.address, w.name_fr as wilaya_fr, cm.name_fr as commune_fr
+      const o = (await db.query<{ status: string; order_number: string; delivery_type: "home" | "desk"; total: number; payment_status: string; customer_name: string | null; customer_phone: string | null; address: string | null; wilaya_fr: string; commune_fr: string | null; wilaya_code: number }>(
+        `select o.wilaya_code, o.status, o.order_number, o.delivery_type, o.total, o.payment_status, o.customer_name, o.customer_phone, o.address, w.name_fr as wilaya_fr, cm.name_fr as commune_fr
            from public.orders o join public.wilayas w on w.code = o.wilaya_code left join public.communes cm on cm.id = o.commune_id where o.id = $1`,
         [id],
       ))[0]!;
       if (o.status !== "pending" || !o.customer_name) throw new ApiError(409, "conflict", "Only a pending order can be confirmed");
-      const items = await db.query<{ product_name: string; size: string; color: string; quantity: number }>(`select product_name, size, color, quantity from public.order_items where order_id = $1`, [id]);
+      const items = await db.query<{ product_name: string; size: string; color: string; quantity: number; unit_price: number }>(`select product_name, size, color, quantity, unit_price from public.order_items where order_id = $1`, [id]);
       let parcel;
       try {
         parcel = await provider.createParcel({
@@ -273,6 +273,8 @@ adminOrderRoutes.openapi(
           deliveryType: o.delivery_type,
           amountToCollect: o.payment_status === "paid" ? 0 : Number(o.total),
           productList: items.map((i) => `${i.product_name} (${i.size}, ${i.color}) x${i.quantity}`).join(", ").slice(0, 250),
+          wilayaCode: Number(o.wilaya_code),
+          items: items.map((i) => ({ name: `${i.product_name} (${i.size}, ${i.color})`, quantity: i.quantity, unitPrice: Number(i.unit_price) })),
         });
       } catch (e) {
         // Log only the kind of failure, never the parcel (it holds the customer's data).

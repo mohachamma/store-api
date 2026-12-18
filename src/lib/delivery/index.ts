@@ -1,5 +1,6 @@
 import type { Query } from "../db.js";
 import { yalidine } from "./yalidine.js";
+import { zrExpress } from "./zrexpress.js";
 import type { DeliveryProvider } from "./types.js";
 
 export * from "./types.js";
@@ -17,7 +18,8 @@ export const manualProvider: DeliveryProvider = {
 /** Every delivery company the store can use. Add new adapters here; the admin picks one from the dashboard. */
 export function buildProviders(): Record<string, DeliveryProvider> {
   const y = yalidine();
-  return { manual: manualProvider, [y.id]: y };
+  const zr = zrExpress();
+  return { manual: manualProvider, [y.id]: y, [zr.id]: zr };
 }
 
 /**

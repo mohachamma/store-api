@@ -11,6 +11,10 @@ export interface ParcelInput {
   amountToCollect: number;
   /** Short plain description of the goods, e.g. "T-shirt (M, black) x2". */
   productList: string;
+  /** Wilaya number (1–58), for companies that look places up by code. */
+  wilayaCode?: number;
+  /** One line per piece, for companies that want the product list itemised. */
+  items?: { name: string; quantity: number; unitPrice: number }[];
 }
 
 export interface ParcelResult {
