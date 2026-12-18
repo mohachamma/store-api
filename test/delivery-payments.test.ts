@@ -6,6 +6,7 @@ import { resetEnvCache } from "../src/env.js";
 import { buildProviders, manualProvider } from "../src/lib/delivery/index.js";
 import type { DeliveryProvider, ParcelInput } from "../src/lib/delivery/types.js";
 import { yalidine } from "../src/lib/delivery/yalidine.js";
+import { intlPhone, zrExpress } from "../src/lib/delivery/zrexpress.js";
 import { chargily } from "../src/lib/payments/chargily.js";
 import type { PaymentProvider } from "../src/lib/payments/types.js";
 import { createTestDb } from "./helpers/db.js";
@@ -205,6 +206,96 @@ describe("Yalidine adapter (against a fake server)", () => {
 
   it("is not configured without keys", () => {
     expect(buildProviders().yalidine!.configured()).toBe(false);
+  });
+});
+
+describe("ZR Express adapter (against a fake server)", () => {
+  const input: ParcelInput = { orderNumber: 1234, customerName: "Amine Benali", phone: "0550123456", address: "12 rue des Tests", wilayaName: "Alger", communeName: "Bab Ezzouar", wilayaCode: 16, deliveryType: "home", amountToCollect: 5300, productList: "Tee (M, black) x1", items: [{ name: "Tee (M, black)", quantity: 1, unitPrice: 4600 }] };
+  type Call = { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> | null };
+  function server(over: (c: Call) => Response | undefined = () => undefined) {
+    const calls: Call[] = [];
+    const fetch = (async (url: string, init: RequestInit) => {
+      const c: Call = { url, method: init.method ?? "GET", headers: init.headers as Record<string, string>, body: init.body ? JSON.parse(init.body as string) : null };
+      calls.push(c);
+      const o = over(c);
+      if (o) return o;
+      const j = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+      if (url.endsWith("/territories/search")) {
+        const f = (c.body!.advancedFilter as { field: string; value: string });
+        if (f.field === "level") return j({ items: [{ id: "w16", code: 16, name: "Alger", level: "wilaya", parentId: null }, { id: "w31", code: 31, name: "Oran", level: "wilaya", parentId: null }] });
+        return j({ items: [{ id: "c1", code: 1601, name: "Bab-Ezzouar", level: "commune", parentId: f.value }, { id: "c2", code: 1602, name: "Kouba", level: "commune", parentId: f.value }] });
+      }
+      if (url.endsWith("/hubs/search")) return j({ items: [{ id: "h-oran", isPickupPoint: true, address: { cityTerritoryId: "w31" } }, { id: "h-kouba", isPickupPoint: true, address: { cityTerritoryId: "w16", districtTerritoryId: "c2" } }, { id: "h-bab", isPickupPoint: true, address: { cityTerritoryId: "w16", districtTerritoryId: "c1" } }] });
+      if (c.method === "POST" && url.endsWith("/parcels")) return j({ id: "p-uuid" }, 201);
+      if (c.method === "DELETE") return j({ id: "p-uuid" });
+      return j({ id: "p-uuid", trackingNumber: "ZR-123", state: { name: "Out for Delivery" } });
+    }) as unknown as typeof fetch;
+    return { calls, fetch };
+  }
+
+  it("turns a local phone into an international one", () => {
+    expect(intlPhone("0550 12 34 56")).toBe("+213550123456");
+    expect(intlPhone("+213550123456")).toBe("+213550123456");
+    expect(intlPhone("00213550123456")).toBe("+213550123456");
+  });
+
+  it("creates, tracks and cancels a parcel with the right headers and fields", async () => {
+    const s = server();
+    const zr = zrExpress({ fetch: s.fetch, apiKey: "key1", tenantId: "ten1", baseUrl: "https://zr.test/api/v1" });
+    expect(zr.configured()).toBe(true);
+    expect(await zr.createParcel(input)).toEqual({ trackingNumber: "ZR-123", status: "Out for Delivery" });
+    expect(s.calls[0]!.headers).toMatchObject({ "X-Api-Key": "key1", "X-Tenant": "ten1" });
+    const post = s.calls.find((c) => c.method === "POST" && c.url.endsWith("/parcels"))!;
+    expect(post.body).toMatchObject({
+      customer: { name: "Amine Benali", phone: { number1: "+213550123456" } },
+      deliveryAddress: { cityTerritoryId: "w16", districtTerritoryId: "c1", street: "12 rue des Tests" },
+      orderedProducts: [{ productName: "Tee (M, black)", unitPrice: 4600, quantity: 1, stockType: "none" }],
+      deliveryType: "home",
+      amount: 5300,
+    });
+    expect(String(post.body!.externalId)).toMatch(/^1234-/);
+    expect(post.body).not.toHaveProperty("hubId");
+    expect(await zr.getTracking("ZR-123")).toEqual({ status: "Out for Delivery" });
+    await zr.cancelParcel("ZR-123");
+    expect(s.calls.at(-1)).toMatchObject({ method: "DELETE", url: "https://zr.test/api/v1/parcels/p-uuid" });
+    // places are looked up once per instance
+    const before = s.calls.filter((c) => c.url.includes("territories")).length;
+    await zr.createParcel(input);
+    expect(s.calls.filter((c) => c.url.includes("territories")).length).toBe(before);
+  });
+
+  it("desk delivery goes to a pickup point of the customer's commune, else of the wilaya", async () => {
+    const s = server();
+    const zr = zrExpress({ fetch: s.fetch, apiKey: "k", tenantId: "t" });
+    await zr.createParcel({ ...input, deliveryType: "desk" });
+    expect(s.calls.find((c) => c.method === "POST" && c.url.endsWith("/parcels"))!.body).toMatchObject({ deliveryType: "pickup-point", hubId: "h-bab" });
+    await zr.createParcel({ ...input, deliveryType: "desk", communeName: "Kouba" });
+    expect(s.calls.filter((c) => c.method === "POST" && c.url.endsWith("/parcels")).at(-1)!.body).toMatchObject({ hubId: "h-kouba" });
+  });
+
+  it("refuses unknown places and errors without leaking the customer's data", async () => {
+    const zr = zrExpress({ fetch: server().fetch, apiKey: "k", tenantId: "t" });
+    await expect(zr.createParcel({ ...input, communeName: "Nowhere" })).rejects.toThrow(/^ZR Express does not know this commune$/);
+    const fail = server((c) => (c.method === "POST" && c.url.endsWith("/parcels") ? new Response("Amine Benali 0550123456", { status: 400 }) : undefined));
+    await expect(zrExpress({ fetch: fail.fetch, apiKey: "k", tenantId: "t" }).createParcel(input)).rejects.toThrow(/^ZR Express answered 400$/);
+  });
+
+  it("removes a parcel that came back without a tracking number", async () => {
+    const s = server((c) => (c.method === "GET" && c.url.endsWith("/parcels/p-uuid") ? new Response(JSON.stringify({ id: "p-uuid" })) : undefined));
+    await expect(zrExpress({ fetch: s.fetch, apiKey: "k", tenantId: "t" }).createParcel(input)).rejects.toThrow(/no tracking number/);
+    expect(s.calls.at(-1)).toMatchObject({ method: "DELETE" });
+  });
+
+  it("gives up when the company does not answer in time (and says so)", async () => {
+    const stuck = ((_url: string, init: RequestInit) =>
+      new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal!.reason)))) as unknown as typeof fetch;
+    const zr = zrExpress({ fetch: stuck, apiKey: "k", tenantId: "t", timeoutMs: 50 });
+    await expect(zr.getTracking("ZR-1")).rejects.toMatchObject({ message: "ZR Express did not answer in time", timedOut: true });
+  });
+
+  it("is not configured without keys", () => {
+    expect(buildProviders().zrexpress!.configured()).toBe(false);
+    expect(buildProviders().zrexpress!.name).toBe("ZR Express");
   });
 });
 

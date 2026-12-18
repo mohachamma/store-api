@@ -40,6 +40,9 @@ const EnvSchema = z.object({
   YALIDINE_API_ID: z.string().min(1).optional(),
   YALIDINE_API_TOKEN: z.string().min(1).optional(),
   DELIVERY_FROM_WILAYA: z.string().min(1).optional(),
+  /** ZR Express (new platform, api.zrexpress.app): API token (portal → API Rest → Token API) and tenant id. Secret. */
+  ZR_EXPRESS_API_KEY: z.string().min(1).optional(),
+  ZR_EXPRESS_TENANT_ID: z.string().min(1).optional(),
   /** Vercel Cron sends this as "Authorization: Bearer <value>" to /cron/*. Secret. */
   CRON_SECRET: z.string().min(16).optional(),
   /**

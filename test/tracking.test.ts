@@ -67,6 +67,14 @@ describe("reading the delivery company's status", () => {
     expect(classifyStatus("Pas encore expédié")).toBeNull(); // still at the shop
     expect(classifyStatus("Prêt à expédier")).toBeNull();
     expect(classifyStatus("created")).toBeNull();
+    // ZR Express state names (English or French)
+    expect(classifyStatus("Delivered")).toBe("delivered");
+    expect(classifyStatus("Livrée")).toBe("delivered");
+    expect(classifyStatus("Out for Delivery")).toBe("shipped");
+    expect(classifyStatus("Dispatched")).toBe("shipped");
+    expect(classifyStatus("Returned to supplier")).toBe("returned");
+    expect(classifyStatus("Ready to Dispatch")).toBeNull();
+    expect(classifyStatus("Cancelled")).toBeNull();
   });
 });
 

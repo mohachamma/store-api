@@ -7,16 +7,17 @@ const plain = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerC
 
 /**
  * What a delivery company's status text means for our order. Written from Yalidine's public status list
- * ("Ramassé", "Expédié", "Sorti en livraison", "Livré", "Retourné au vendeur", ...): verify once with real parcels.
+ * ("Ramassé", "Expédié", "Sorti en livraison", "Livré", "Retourné au vendeur", ...) and ZR Express's documented
+ * state names, which may be English ("Out for Delivery", "Delivered", ...): verify once with real parcels.
  */
 export function classifyStatus(status: string): "shipped" | "delivered" | "returned" | null {
   const s = plain(status);
   if (!s || s === "created" || s === "unknown") return null;
   // Still at the shop: not on the road yet.
-  if (/pas encore|pret a expedier|en preparation|a verifier|annule/.test(s)) return null;
-  if (s === "livre") return "delivered";
-  if (/retourne au vendeur|retour.*vendeur|rendu au vendeur/.test(s)) return "returned";
-  if (/ramasse|expedie|transfert|centre|localisation|wilaya|livreur|en livraison|tentative|alerte|attente du client|bloque|debloque|retour/.test(s)) return "shipped";
+  if (/pas encore|pret a expedier|en preparation|a verifier|annule|nouveau|en attente de ramassage|ready to (dispatch|ship)|cancel|^new$|^pending$|^draft$|^created$/.test(s)) return null;
+  if (s === "livre" || s === "livree" || s === "delivered") return "delivered";
+  if (/retourne au (vendeur|fournisseur|expediteur)|retour.*vendeur|rendu au (vendeur|fournisseur)|returned to (supplier|sender|seller|vendor)|^returned$|^retourne$/.test(s)) return "returned";
+  if (/ramasse|expedie|transfert|centre|localisation|wilaya|livreur|en livraison|tentative|alerte|attente du client|bloque|debloque|retour|dispatched|shipped|in transit|picked up|on route|en route|out for delivery|at hub|hub|failed delivery|return/.test(s)) return "shipped";
   return null;
 }
 
