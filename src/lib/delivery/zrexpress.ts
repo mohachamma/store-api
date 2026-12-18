@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { getEnv } from "../../env.js";
 import { OUTSIDE_TIMEOUT_MS } from "../timeout.js";
-import { DeliveryError, type DeliveryProvider, type ParcelInput } from "./types.js";
+import { DeliveryError, type DeliveryProvider, type DeliveryRate, type ParcelInput } from "./types.js";
 
 type FetchLike = typeof fetch;
 
@@ -58,7 +58,7 @@ export function zrExpress(opts: { fetch?: FetchLike; apiKey?: string; tenantId?:
     let data: unknown = null;
     try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
     // Never put the response body in the error: it can echo the customer's personal data.
-    if (!res.ok) throw new DeliveryError(`ZR Express answered ${res.status}`, res.status >= 500 || res.status === 429);
+    if (!res.ok) throw new DeliveryError(`ZR Express answered ${res.status}`, res.status >= 500 || res.status === 429, false, res.status === 404);
     return data;
   }
 
@@ -139,6 +139,21 @@ export function zrExpress(opts: { fetch?: FetchLike; apiKey?: string; tenantId?:
     async getTracking(tracking) {
       const p = await getParcel(tracking);
       return { status: p?.state?.name || "unknown" };
+    },
+    async getRates() {
+      const r = (await call("/delivery-pricing/rates")) as { rates?: { toTerritoryCode?: number | null; toTerritoryLevel?: string | null; deliveryPrices?: { deliveryType?: string | null; price?: number }[] | null }[] } | null;
+      const out = new Map<number, DeliveryRate>();
+      for (const t of r?.rates ?? []) {
+        const code = t.toTerritoryCode ?? 0;
+        // Wilaya-level prices only (communes may carry their own rows): codes 1–58.
+        if (!Number.isInteger(code) || code < 1 || code > 58 || (t.toTerritoryLevel && t.toTerritoryLevel !== "wilaya")) continue;
+        const price = (type: string) => {
+          const p = t.deliveryPrices?.find((d) => (d.deliveryType ?? "").toLowerCase() === type)?.price;
+          return typeof p === "number" && p >= 0 ? Math.round(p) : null;
+        };
+        out.set(code, { wilayaCode: code, home: price("home"), desk: price("pickup-point") });
+      }
+      return [...out.values()].sort((a, b) => a.wilayaCode - b.wilayaCode);
     },
     async cancelParcel(tracking) {
       const p = await getParcel(tracking);
