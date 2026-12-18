@@ -1,9 +1,10 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
-import { getActiveProviderId } from "../lib/delivery/index.js";
+import { DeliveryError, getActiveProviderId } from "../lib/delivery/index.js";
+import { importRates, RATES_TARGETS, type RatesTarget } from "../lib/delivery/rates.js";
 import { syncTracking } from "../lib/tracking.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import type { AppEnv } from "../lib/types.js";
-import { ownerScope } from "../lib/permissions.js";
+import { canSeeCosts, ownerScope } from "../lib/permissions.js";
 import { assertOwnOrder } from "../lib/product-scope.js";
 
 const json = <T extends z.ZodTypeAny>(schema: T, description: string) => ({ description, content: { "application/json": { schema } } });
@@ -19,12 +20,16 @@ const DeliverySettings = z
     providers: z.array(z.object({ id: z.string(), name: z.string(), configured: z.boolean() })),
     /** Other delivery companies the owner added by name (no integration: he types the tracking number and may save a tracking page link). `id` = lower-case name, which is what orders store. */
     customCompanies: z.array(z.object({ id: z.string(), name: z.string() })),
+    /** Ids of the companies whose price list can be imported (`POST /admin/shipping/import-rates`). */
+    ratesFrom: z.array(z.string()),
+    /** Copy the active company's prices every night: off, into the customer fees, into the store's delivery costs, or both. */
+    autoRates: z.enum(["off", ...RATES_TARGETS]),
   })
   .openapi("AdminDelivery");
 
 export const adminDeliveryRoutes = new OpenAPIHono<AppEnv>();
 
-type Saved = { provider?: string; tracking_urls?: Record<string, string>; custom_companies?: string[] };
+type Saved = { provider?: string; tracking_urls?: Record<string, string>; custom_companies?: string[]; auto_rates?: "off" | RatesTarget };
 
 const companyId = (name: string) => name.trim().toLowerCase();
 
@@ -37,6 +42,8 @@ async function current(c: { get: (k: "db" | "delivery") => never }) {
     trackingUrls: saved.tracking_urls ?? {},
     providers: Object.values(all).map((p) => ({ id: p.id, name: p.name, configured: p.configured() })),
     customCompanies: (saved.custom_companies ?? []).map((name) => ({ id: companyId(name), name })),
+    ratesFrom: Object.values(all).filter((p) => p.getRates && p.configured()).map((p) => p.id),
+    autoRates: saved.auto_rates ?? "off",
   };
 }
 
@@ -58,6 +65,7 @@ adminDeliveryRoutes.openapi(
           provider: z.string().min(1).max(40).optional(),
           /** The full list of the owner's own companies (names). Removing a name also removes its tracking link. */
           customCompanies: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
+          autoRates: z.enum(["off", ...RATES_TARGETS]).optional(),
           trackingUrls: z.record(z.string().min(1).max(60), z.union([z.literal(""), z.string().max(300).regex(/^https:\/\/\S+$/, "Must start with https://").refine((u) => u.includes("{tracking}"), "Put {tracking} where the parcel code goes")])).optional(),
         }),
       ),
@@ -94,7 +102,10 @@ adminDeliveryRoutes.openapi(
       if (v) urls[k.toLowerCase()] = v;
       else delete urls[k.toLowerCase()];
     }
-    await db.query(`insert into public.site_settings (key, value) values ('delivery', $1::jsonb) on conflict (key) do update set value = excluded.value`, [JSON.stringify({ provider, tracking_urls: urls, custom_companies: custom })]);
+    const autoRates = b.autoRates ?? old.auto_rates ?? "off";
+    // Delivery costs are money figures: only members who see costs may have them overwritten every night.
+    if (b.autoRates && b.autoRates !== "off" && b.autoRates !== "fees" && !canSeeCosts(c)) throw new ApiError(403, "no_permission", "You cannot change delivery costs");
+    await db.query(`insert into public.site_settings (key, value) values ('delivery', $1::jsonb) on conflict (key) do update set value = excluded.value`, [JSON.stringify({ ...old, provider, tracking_urls: urls, custom_companies: custom, auto_rates: autoRates })]);
     return c.json(await current(c as never), 200);
   },
 );
@@ -122,8 +133,47 @@ adminDeliveryRoutes.openapi(
       const t = await syncTracking(db, c.get("delivery"), o);
       return c.json({ deliveryStatus: t?.deliveryStatus ?? "unknown" }, 200);
     } catch (e) {
+      if (e instanceof DeliveryError && e.notFound) {
+        // Deleted in the company's dashboard (or never there): say so on the order instead of failing.
+        await db.query(`update public.orders set delivery_status = $2, tracking_checked_at = now() where id = $1`, [id, "not_found"]);
+        throw new ApiError(404, "parcel_not_found", `${p.name} no longer has this parcel (deleted on its side?). Cancel the order or confirm it again by hand.`);
+      }
       console.error("Tracking refresh failed:", (e as Error).name);
       throw new ApiError(502, "delivery_failed", `${p.name} did not answer. Try again later.`);
+    }
+  },
+);
+
+adminDeliveryRoutes.openapi(
+  createRoute({
+    method: "post",
+    path: "/admin/shipping/import-rates",
+    tags: ["Admin"],
+    security,
+    summary: "Copy the active delivery company's prices into the wilaya fees (what the customer pays), the delivery costs (what the store pays), or both",
+    request: { body: body(z.object({ target: z.enum(RATES_TARGETS).default("fees") })) },
+    responses: {
+      200: json(z.object({ provider: z.string(), updated: z.number().int(), missing: z.array(z.number().int()) }).openapi("ImportRatesResult"), "Imported (`missing` = active wilayas the company gave no price for: left as they were)"),
+      502: json(ErrorSchema, "Delivery company unavailable"),
+      504: json(ErrorSchema, "Delivery company too slow"),
+      ...errors,
+    },
+  }),
+  async (c) => {
+    const { target } = c.req.valid("json");
+    if (target !== "fees" && !canSeeCosts(c)) throw new ApiError(403, "no_permission", "You cannot change delivery costs");
+    const db = c.get("db");
+    const p = c.get("delivery")[await getActiveProviderId(db)];
+    if (!p || !p.getRates) throw new ApiError(409, "no_price_list", "The delivery company in use does not publish its prices");
+    if (!p.configured()) throw new ApiError(409, "delivery_not_configured", `${p.name} keys are not set on the server yet`);
+    try {
+      const r = await db.tx((q) => importRates(q, p, target));
+      return c.json({ provider: p.id, ...r }, 200);
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      console.error("Rates import failed:", (e as Error).name);
+      if (e instanceof DeliveryError && e.timedOut) throw new ApiError(504, "delivery_timeout", `${p.name} did not answer in time. Try again.`);
+      throw new ApiError(502, "delivery_failed", `${p.name} did not give its prices. Try again later.`);
     }
   },
 );

@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { resetEnvCache } from "../src/env.js";
 import { buildProviders, manualProvider } from "../src/lib/delivery/index.js";
-import type { DeliveryProvider, ParcelInput } from "../src/lib/delivery/types.js";
+import { DeliveryError, type DeliveryProvider, type ParcelInput } from "../src/lib/delivery/types.js";
 import { yalidine } from "../src/lib/delivery/yalidine.js";
 import { intlPhone, zrExpress } from "../src/lib/delivery/zrexpress.js";
 import { chargily } from "../src/lib/payments/chargily.js";
@@ -19,12 +19,14 @@ let adminToken: string;
 const parcels: ParcelInput[] = [];
 const cancelled: string[] = [];
 let failParcel = false;
+let parcelGone = false;
 
 const fakeCompany: DeliveryProvider = {
   id: "fakeco", name: "FakeCo", configured: () => true,
   async createParcel(i) { if (failParcel) throw new Error("boom"); parcels.push(i); return { trackingNumber: `FAKE-${i.orderNumber}`, status: "created" }; },
-  async getTracking() { return { status: "in_transit" }; },
+  async getTracking() { if (parcelGone) throw new DeliveryError("gone", false, false, true); return { status: "in_transit" }; },
   async cancelParcel(t) { cancelled.push(t); },
+  async getRates() { return [{ wilayaCode: 16, home: 650, desk: 400 }, { wilayaCode: 31, home: 800, desk: null }]; },
 };
 const unconfigured: DeliveryProvider = { ...fakeCompany, id: "nokeys", name: "NoKeys", configured: () => false };
 let payConfigured = true;
@@ -293,6 +295,20 @@ describe("ZR Express adapter (against a fake server)", () => {
     await expect(zr.getTracking("ZR-1")).rejects.toMatchObject({ message: "ZR Express did not answer in time", timedOut: true });
   });
 
+  it("reads ZR's price list per wilaya (home and pickup point)", async () => {
+    const fake = (async () => new Response(JSON.stringify({ rates: [
+      { toTerritoryCode: 16, toTerritoryLevel: "wilaya", deliveryPrices: [{ deliveryType: "home", price: 600 }, { deliveryType: "pickup-point", price: 399.6 }] },
+      { toTerritoryCode: 1601, toTerritoryLevel: "commune", deliveryPrices: [{ deliveryType: "home", price: 1 }] },
+      { toTerritoryCode: 33, toTerritoryLevel: "wilaya", deliveryPrices: [{ deliveryType: "home", price: 1400 }] },
+    ] }))) as unknown as typeof fetch;
+    expect(await zrExpress({ fetch: fake, apiKey: "k", tenantId: "t" }).getRates!()).toEqual([{ wilayaCode: 16, home: 600, desk: 400 }, { wilayaCode: 33, home: 1400, desk: null }]);
+  });
+
+  it("says when ZR no longer knows a parcel", async () => {
+    const gone = (async () => new Response("{}", { status: 404 })) as unknown as typeof fetch;
+    await expect(zrExpress({ fetch: gone, apiKey: "k", tenantId: "t" }).getTracking("ZR-1")).rejects.toMatchObject({ notFound: true });
+  });
+
   it("is not configured without keys", () => {
     expect(buildProviders().zrexpress!.configured()).toBe(false);
     expect(buildProviders().zrexpress!.name).toBe("ZR Express");
@@ -398,5 +414,54 @@ describe("withTimeout", () => {
     const { withTimeout, TimeoutError } = await import("../src/lib/timeout.js");
     await expect(withTimeout(new Promise(() => {}), 20)).rejects.toBeInstanceOf(TimeoutError);
     await expect(withTimeout(Promise.resolve(7), 1000)).resolves.toBe(7);
+  });
+});
+
+describe("delivery company prices", () => {
+  const wilaya = async (code: number) => (await pg.query<{ home_fee: number; desk_fee: number; home_cost: number; desk_cost: number }>(`select home_fee, desk_fee, home_cost, desk_cost from wilayas where code = $1`, [code])).rows[0]!;
+  it("imports the company's prices into the fees, the costs or both", async () => {
+    expect((await admin("PUT", "/admin/delivery", { provider: "fakeco" })).body.ratesFrom).toContain("fakeco");
+    const before31 = await wilaya(31);
+    const r = await admin("POST", "/admin/shipping/import-rates", { target: "fees" });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ provider: "fakeco", updated: 2 });
+    expect(r.body.missing).toContain(1);
+    expect(r.body.missing).not.toContain(16);
+    expect(await wilaya(16)).toMatchObject({ home_fee: 650, desk_fee: 400 });
+    expect(await wilaya(31)).toMatchObject({ home_fee: 800, desk_fee: before31.desk_fee, home_cost: before31.home_cost }); // no desk price: kept
+    await admin("POST", "/admin/shipping/import-rates", { target: "costs" });
+    expect(await wilaya(16)).toMatchObject({ home_cost: 650, desk_cost: 400 });
+  });
+
+  it("refuses when the company in use has no price list", async () => {
+    await admin("PUT", "/admin/delivery", { provider: "manual" });
+    expect((await admin("POST", "/admin/shipping/import-rates", { target: "fees" })).body.error.code).toBe("no_price_list");
+  });
+
+  it("copies the prices every night when the owner asked for it", async () => {
+    const s = await admin("PUT", "/admin/delivery", { provider: "fakeco", autoRates: "both" });
+    expect(s.body.autoRates).toBe("both");
+    await pg.query(`update wilayas set home_fee = 1, home_cost = 1 where code = 16`);
+    const run = await api("GET", "/cron/cleanup", undefined, "cron-secret-cron-secret");
+    expect(run.body.ratesImported).toBe(2);
+    expect(await wilaya(16)).toMatchObject({ home_fee: 650, home_cost: 650 });
+    // other settings are kept when only one is changed
+    expect((await admin("PUT", "/admin/delivery", { autoRates: "off" })).body).toMatchObject({ provider: "fakeco", autoRates: "off" });
+    expect((await api("GET", "/cron/cleanup", undefined, "cron-secret-cron-secret")).body.ratesImported).toBeNull();
+  });
+});
+
+describe("a parcel deleted at the company", () => {
+  it("answers parcel_not_found and marks the order instead of failing", async () => {
+    await admin("PUT", "/admin/delivery", { provider: "fakeco" });
+    const o = await place();
+    const id = await orderId(o.body.orderNumber);
+    expect((await admin("POST", `/admin/orders/${id}/confirm`, {})).status).toBe(200);
+    parcelGone = true;
+    const r = await admin("POST", `/admin/orders/${id}/refresh-tracking`);
+    parcelGone = false;
+    expect(r.status).toBe(404);
+    expect(r.body.error.code).toBe("parcel_not_found");
+    expect((await pg.query<{ delivery_status: string }>(`select delivery_status from orders where id = $1`, [id])).rows[0]!.delivery_status).toBe("not_found");
   });
 });

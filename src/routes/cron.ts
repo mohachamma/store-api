@@ -5,11 +5,13 @@ import { getEnv } from "../env.js";
 import { ApiError, ErrorSchema } from "../lib/errors.js";
 import { sendPurchase } from "../lib/ad-events.js";
 import { syncTracking } from "../lib/tracking.js";
+import { getActiveProviderId } from "../lib/delivery/index.js";
+import { importRates } from "../lib/delivery/rates.js";
 import { cronCheckIn } from "../lib/sentry.js";
 import { expirePendingOrders } from "../lib/pending-orders.js";
 import type { AppEnv } from "../lib/types.js";
 
-const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int(), stockAlertsExpired: z.number().int(), rateLimitsCleared: z.number().int(), visitorCodesCleared: z.number().int() }).openapi("CleanupResult");
+const Result = z.object({ expiredOrders: z.number().int(), deletedEvents: z.number().int(), trackingUpdated: z.number().int(), ipFingerprintsErased: z.number().int(), adEventsRetried: z.number().int(), adMatchErased: z.number().int(), stockAlertsExpired: z.number().int(), rateLimitsCleared: z.number().int(), visitorCodesCleared: z.number().int(), ratesImported: z.number().int().nullable() }).openapi("CleanupResult");
 
 export const cronRoutes = new OpenAPIHono<AppEnv>();
 
@@ -65,5 +67,13 @@ async function cleanup(c: Context<AppEnv>): Promise<z.infer<typeof Result>> {
   const limits = await db.query<{ bucket: string }>(`delete from public.rate_limits where reset_at < now() - interval '1 day' returning bucket`);
   // Daily visitor codes (one-way, change every day) are only needed on their own day.
   const visitors = await db.query<{ n: number }>(`with d as (delete from public.analytics_visitors where day < (now() at time zone 'Africa/Algiers')::date - 1 returning 1) select count(*)::int as n from d`);
-  return { expiredOrders: expired, deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length, visitorCodesCleared: Number(visitors[0]?.n ?? 0) };
+  // Delivery prices: copied from the company every night when the owner asked for it (a failure keeps yesterday's prices).
+  let ratesImported: number | null = null;
+  const delivery = (await db.query<{ value: { auto_rates?: string } }>(`select value from public.site_settings where key = 'delivery'`))[0]?.value;
+  const target = delivery?.auto_rates;
+  if (target === "fees" || target === "costs" || target === "both") {
+    const p = c.get("delivery")[await getActiveProviderId(db)];
+    if (p?.getRates && p.configured()) ratesImported = await db.tx((q) => importRates(q, p, target)).then((r) => r.updated, () => null);
+  }
+  return { ratesImported, expiredOrders: expired, deletedEvents: events.length, trackingUpdated: updated, ipFingerprintsErased: ips.length, adEventsRetried: retry.length, adMatchErased: erased.length, stockAlertsExpired: alerts.length, rateLimitsCleared: limits.length, visitorCodesCleared: Number(visitors[0]?.n ?? 0) };
 }

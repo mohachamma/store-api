@@ -32,11 +32,23 @@ export interface DeliveryProvider {
   createParcel(input: ParcelInput): Promise<ParcelResult>;
   getTracking(trackingNumber: string): Promise<{ status: string }>;
   cancelParcel(trackingNumber: string): Promise<void>;
+  /** The company's own price per wilaya (DZD; null = that delivery type is not offered there). Only for companies that publish one. */
+  getRates?(): Promise<DeliveryRate[]>;
+}
+
+export interface DeliveryRate {
+  wilayaCode: number;
+  home: number | null;
+  desk: number | null;
 }
 
 export class DeliveryError extends Error {
-  /** `timedOut`: the company did not answer in time — a parcel may still have been created on its side. */
-  constructor(message: string, readonly retryable = false, readonly timedOut = false) {
+  /**
+   * `timedOut`: the company did not answer in time — a parcel may still have been created on its side.
+   * `notFound`: the company does not know this parcel (e.g. it was deleted in the company's dashboard).
+   */
+  constructor(message: string, readonly retryable = false, readonly timedOut = false, readonly notFound = false) {
     super(message);
+    this.name = "DeliveryError";
   }
 }
