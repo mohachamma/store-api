@@ -222,6 +222,17 @@ describe("collections", () => {
     expect((await call("DELETE", `/admin/collections/${cid}`)).status).toBe(404);
     expect((await call("GET", "/admin/products?limit=100")).body.total).toBeGreaterThanOrEqual(16); // products stay
   });
+  it("a collection without its own cover shows the home slide that opens it (never an empty image)", async () => {
+    const created = await call("POST", "/admin/collections", { title: { ar: "بدون غلاف", fr: "Sans couverture", en: "" }, isPublished: true });
+    expect(created.status).toBe(200);
+    const cid = created.body.id as string;
+    const slide = await call("POST", "/admin/slides", { title: { ar: "شريحة", fr: "", en: "" }, imageUrl: "/placeholders/hero-2.svg", collectionId: cid });
+    expect(slide.status).toBe(200);
+    const page = await pub(`/catalog/collections/${created.body.slug}?locale=ar`);
+    expect(page.heroImage.url).toContain("hero-2.svg");
+    await call("DELETE", `/admin/slides/${slide.body.id}`);
+    await call("DELETE", `/admin/collections/${cid}`);
+  });
 });
 
 describe("security", () => {

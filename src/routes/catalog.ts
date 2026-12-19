@@ -323,7 +323,17 @@ catalogRoutes.openapi(
     const db = c.get("db");
     const col = (
       await db.query<{ id: string; slug: string; title: unknown; hero_path: string | null }>(
-        `select id, slug, title, hero_path from public.collections where slug = $1 and is_published`,
+        // No cover of its own: the home slide that opens this collection (so the photo morphs into the same picture),
+        // else its first published look. Never an empty address (the storefront's image component refuses one).
+        `select c.id, c.slug, c.title,
+                coalesce(c.hero_path,
+                  (select s.image_path from public.slides s
+                    where s.collection_id = c.id and s.is_active and s.kind = 'hero'
+                    order by s.sort_order, s.created_at limit 1),
+                  (select l.image_path from public.looks l
+                    where l.collection_id = c.id and l.is_published
+                    order by l.sort_order, l.created_at limit 1)) as hero_path
+           from public.collections c where c.slug = $1 and c.is_published`,
         [slug],
       )
     )[0];
