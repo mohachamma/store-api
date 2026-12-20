@@ -95,8 +95,9 @@ export function initSentry(overrides: Partial<NodeOptions> = {}): void {
       environment: process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "development",
       release: process.env.VERCEL_GIT_COMMIT_SHA,
       dataCollection: PRIVATE_DATA,
-      // 10% of requests are traced (speed of routes, database and outside calls).
-      tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0.1),
+      // 1% of requests are traced (speed of routes, database and outside calls): enough to see slow routes, light on the
+      // free hosting CPU budget. Errors are always reported, whatever this rate.
+      tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0.01),
       // Our own warn/error log lines (they never contain personal data) go to Sentry Logs.
       integrations: [Sentry.consoleLoggingIntegration({ levels: ["warn", "error"] })],
       beforeSend: (event) => scrubEvent(event),

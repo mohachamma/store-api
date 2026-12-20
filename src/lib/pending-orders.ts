@@ -1,4 +1,5 @@
 import type { Query } from "./db.js";
+import { pingStorefrontLater } from "./storefront-refresh.js";
 
 /** Default: a pending order the owner did not confirm (or cancel) within this many hours is cancelled and its pieces go back to stock. */
 export const PENDING_ORDER_HOURS = 12;
@@ -20,7 +21,10 @@ export async function pendingHours(db: Query): Promise<number> {
 /** Cancels pending orders older than the chosen delay (paid card orders excepted). Returns how many were cancelled. */
 export async function expirePendingOrders(db: Query): Promise<number> {
   const r = await db.query<{ n: number }>(`select public.expire_pending_orders_after($1) as n`, [await pendingHours(db)]);
-  return Number(r[0]?.n ?? 0);
+  const n = Number(r[0]?.n ?? 0);
+  // Their pieces are back on sale: the storefront shows it at once.
+  if (n > 0) void pingStorefrontLater();
+  return n;
 }
 
 /**

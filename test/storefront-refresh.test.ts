@@ -29,6 +29,8 @@ const app = () => {
   a.put("/admin/products/1", (c) => c.json({}));
   a.put("/admin/bad", (c) => c.json({}, 422));
   a.post("/admin/orders/5/status", (c) => c.json({}));
+  a.delete("/admin/orders/5", (c) => c.json({}));
+  a.post("/admin/orders/5/confirm", (c) => c.json({}));
   return a;
 };
 
@@ -41,8 +43,14 @@ describe("refreshStorefront", () => {
   it("stays quiet for reads, refused saves and areas the storefront does not show", async () => {
     await app().request("/admin/products");
     await app().request("/admin/bad", { method: "PUT" });
-    await app().request("/admin/orders/5/status", { method: "POST" });
+    await app().request("/admin/orders/5/confirm", { method: "POST" });
     expect(calls).toEqual([]);
+  });
+
+  it("refreshes after order actions that give stock back (status change, delete)", async () => {
+    await app().request("/admin/orders/5/status", { method: "POST" });
+    await app().request("/admin/orders/5", { method: "DELETE" });
+    expect(calls).toHaveLength(2);
   });
 
   it("does nothing when no secret is configured, and never breaks the save when the storefront is down", async () => {
