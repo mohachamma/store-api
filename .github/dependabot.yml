@@ -7,6 +7,13 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    # Major versions that break the build today (TypeScript 7: openapi-typescript and typescript-eslint do not accept it yet;
+    # Hono 5 / transformers 4: big changes that need a manual test). Revisit by hand later.
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "hono"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]

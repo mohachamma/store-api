@@ -1,5 +1,17 @@
 {
-  "regions": ["fra1"],
+  "regions": [
+    "fra1"
+  ],
   "buildCommand": "npm run build && npm run db:migrate",
-  "crons": [{ "path": "/cron/cleanup", "schedule": "0 3 * * *" }]
+  "crons": [
+    {
+      "path": "/cron/cleanup",
+      "schedule": "0 3 * * *"
+    }
+  ],
+  "git": {
+    "deploymentEnabled": {
+      "dependabot/**": false
+    }
+  }
 }
