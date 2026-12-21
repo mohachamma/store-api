@@ -14,6 +14,7 @@ import { syncTracking } from "../lib/tracking.js";
 import { releaseExpiredOrders } from "../lib/pending-orders.js";
 import { loadMessages, render, waLink } from "../lib/whatsapp.js";
 import type { AppEnv } from "../lib/types.js";
+import { pingStorefrontLater } from "../lib/storefront-refresh.js";
 import { imageUrl } from "../lib/media.js";
 import { reviewSettings } from "../lib/reviews.js";
 
@@ -232,6 +233,8 @@ orderRoutes.openapi(
         throw new ApiError(502, "payment_failed", "Could not start the card payment. Please try again or choose cash on delivery.");
       }
     }
+    // The pieces it took are no longer on sale: the storefront (which keeps its pages for an hour) shows it at once.
+    void pingStorefrontLater();
     // Purchase sent to the ad platforms now when the owner chose "when the order is placed" (never blocks the order).
     await sendPurchase(db, r.orderId, "placed");
     // Notification on the phones of the team members who handle orders (no customer data in it).
