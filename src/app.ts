@@ -7,6 +7,7 @@ import { errorBody, handleError } from "./lib/errors.js";
 import { perf } from "./lib/perf.js";
 import { initSentry, Sentry, sentryOn, sentryRequests } from "./lib/sentry.js";
 import { refreshStorefront } from "./lib/storefront-refresh.js";
+import { onWorkers } from "./lib/request-scope.js";
 import { supabaseAdmins, type AdminDirectory } from "./lib/admins.js";
 import { hibpPasswords, noPasswordCheck, type PasswordChecker } from "./lib/pwned.js";
 import { requireAdmin, requireUser } from "./lib/auth.js";
@@ -78,7 +79,8 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   });
 
   // Vercel may load this module without running src/instrument.ts first: start Sentry here too (runs once).
-  if (process.env.NODE_ENV !== "test") initSentry();
+  // (On Cloudflare Workers src/worker.ts starts it inside the first request: the runtime forbids it at load time.)
+  if (process.env.NODE_ENV !== "test" && !onWorkers()) initSentry();
   // Names each traced request after its route; errors are reported by handleError only (never 4xx).
   if (sentryOn()) {
     app.use("*", sentryRequests());
@@ -152,7 +154,10 @@ export function createApp(deps: { db?: Db; storage?: ImageStorage; delivery?: Re
   app.route("/", adminReviewRoutes);
   app.openAPIRegistry.registerComponent("securitySchemes", "bearerAuth", { type: "http", scheme: "bearer", bearerFormat: "JWT" });
 
-  app.doc31("/openapi.json", OPENAPI_INFO);
+  // The document is the same for the life of the process: build it once (it takes ~100 ms of CPU, too much for a
+  // Cloudflare Worker per request).
+  let openapiDoc: ReturnType<typeof app.getOpenAPI31Document> | undefined;
+  app.get("/openapi.json", (c) => c.json((openapiDoc ??= app.getOpenAPI31Document(OPENAPI_INFO))));
 
   app.notFound((c) => c.json(errorBody("not_found", "Route not found"), 404));
   app.onError(handleError);

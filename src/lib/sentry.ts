@@ -1,5 +1,5 @@
 import * as Sentry from "@sentry/node";
-import { waitUntil } from "@vercel/functions";
+import { runLater } from "./request-scope.js";
 import type { MiddlewareHandler } from "hono";
 import type { ErrorEvent, ExhaustiveDataCollection, NodeOptions } from "@sentry/node";
 
@@ -173,7 +173,7 @@ export function sentryRequests(): MiddlewareHandler {
         }
       }),
     ).finally(() => {
-      if (process.env.VERCEL) waitUntil(Sentry.flush(2000));
+      runLater(Sentry.flush(2000));
     });
 }
 

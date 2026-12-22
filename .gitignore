@@ -6,3 +6,7 @@ dist
 .vercel
 coverage
 openapi.json
+
+# Cloudflare Workers (local secrets, build output)
+.dev.vars*
+.wrangler/

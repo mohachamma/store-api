@@ -1,6 +1,7 @@
 import postgres from "postgres";
 import { getEnv } from "../env.js";
 import { ApiError } from "./errors.js";
+import { currentScope } from "./request-scope.js";
 
 /**
  * Minimal database interface used by every route.
@@ -59,8 +60,39 @@ export async function guarded<T>(attempt: () => PromiseLike<T>, opts: { ms: numb
 
 let shared: Db | undefined;
 
+/**
+ * Cloudflare Workers: one small client per request (a socket opened for one request cannot serve another), closed by
+ * src/worker.ts once the answer and its background tasks are done. Hyperdrive (binding HYPERDRIVE, set by the worker
+ * entry as `HYPERDRIVE_URL`) keeps the real connections warm near the database; without it the client connects to
+ * DATABASE_URL directly.
+ */
+function scopedDb(): Db | undefined {
+  const scope = currentScope();
+  if (!scope) return undefined;
+  const existing = scope.values.get("db") as Db | undefined;
+  if (existing) return existing;
+  const url = process.env.HYPERDRIVE_URL ?? getEnv().DATABASE_URL;
+  if (!url) throw new ApiError(503, "service_unavailable", "Database is not configured");
+  // One connection, one query at a time: queries of one request run one after the other (see max_pipeline below).
+  const sql = postgres(url, { prepare: false, max: 1, max_pipeline: 1, idle_timeout: 5, connect_timeout: 10 });
+  scope.closers.push(() => sql.end({ timeout: 5 }));
+  const db: Db = {
+    query: async <T>(text: string, params: unknown[] = []) =>
+      (await guarded(() => sql.unsafe(jsonbSafe(text), params as never[]), { ms: 15000, retry: false, onTimeout: () => undefined })) as unknown as T[],
+    tx: (fn) =>
+      guarded(
+        () => sql.begin(async (t) => fn({ query: async <T>(text: string, params: unknown[] = []) => (await t.unsafe(jsonbSafe(text), params as never[])) as unknown as T[] })),
+        { ms: 15000, retry: false, onTimeout: () => undefined },
+      ) as never,
+  };
+  scope.values.set("db", db);
+  return db;
+}
+
 /** Real connection (created on first use). Uses the service/owner role, so it bypasses RLS like the service key. */
 export function getDb(): Db {
+  const scoped = scopedDb();
+  if (scoped) return scoped;
   if (shared) return shared;
   const url = getEnv().DATABASE_URL;
   if (!url) throw new ApiError(503, "service_unavailable", "Database is not configured");

@@ -1,4 +1,4 @@
-import { waitUntil } from "@vercel/functions";
+import { runLater } from "./request-scope.js";
 import type { MiddlewareHandler } from "hono";
 import { getEnv } from "../env.js";
 import type { AppEnv } from "./types.js";
@@ -31,7 +31,7 @@ export async function pingStorefront(): Promise<void> {
  */
 export function pingStorefrontLater(): Promise<void> {
   const p = pingStorefront();
-  if (process.env.VERCEL) waitUntil(p);
+  runLater(p);
   return p;
 }
 
