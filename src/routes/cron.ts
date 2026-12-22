@@ -8,6 +8,7 @@ import { syncTracking } from "../lib/tracking.js";
 import { getActiveProviderId } from "../lib/delivery/index.js";
 import { importRates } from "../lib/delivery/rates.js";
 import { cronCheckIn } from "../lib/sentry.js";
+import { onWorkers } from "../lib/request-scope.js";
 import { expirePendingOrders } from "../lib/pending-orders.js";
 import type { AppEnv } from "../lib/types.js";
 
@@ -38,9 +39,12 @@ async function cleanup(c: Context<AppEnv>): Promise<z.infer<typeof Result>> {
   const events = await db.query<{ id: string }>(`delete from public.admin_events where created_at < now() - interval '60 days' returning id`);
   // Connection fingerprints are only a short-term hint (several numbers from one connection in a day): erase them after 90 days.
   const ips = await db.query<{ id: string }>(`update public.orders set ip_key = null where ip_key is not null and created_at < now() - interval '90 days' returning id`);
-  // Refresh the status of parcels still on the road (at most 100 per run, one company call each).
+  // Refresh the status of parcels still on the road (one company call each). A Cloudflare Worker may make only 50 outside
+  // calls per run on the free plan, so it takes fewer per run (the customer's order page and the dashboard refresh the rest).
+  const batch = onWorkers() ? { parcels: 30, ads: 8 } : { parcels: 100, ads: 50 };
   const open = await db.query<{ id: string; status: string; delivery_company: string; tracking_number: string }>(
-    `select id, status, delivery_company, tracking_number from public.orders where status in ('confirmed', 'shipped') and tracking_number is not null and delivery_company is not null and delivery_company <> 'manual' order by updated_at limit 100`,
+    `select id, status, delivery_company, tracking_number from public.orders where status in ('confirmed', 'shipped') and tracking_number is not null and delivery_company is not null and delivery_company <> 'manual' order by updated_at limit $1`,
+    [batch.parcels],
   );
   let updated = 0;
   for (const o of open) {
@@ -57,7 +61,8 @@ async function cleanup(c: Context<AppEnv>): Promise<z.infer<typeof Result>> {
     `select id from public.orders where ad_match is not null and ad_events is not null and status <> 'cancelled'
         and (ad_events->'meta'->>'status' = 'failed' or ad_events->'tiktok'->>'status' = 'failed')
         and coalesce((ad_events->'meta'->>'tries')::int, 0) < 5 and coalesce((ad_events->'tiktok'->>'tries')::int, 0) < 5
-        and created_at > now() - interval '7 days' order by created_at limit 50`,
+        and created_at > now() - interval '7 days' order by created_at limit $1`,
+    [batch.ads],
   );
   for (const o of retry) await sendPurchase(db, o.id, "retry");
   const erased = await db.query<{ id: string }>(`update public.orders set ad_match = null where ad_match is not null and created_at < now() - interval '30 days' returning id`);

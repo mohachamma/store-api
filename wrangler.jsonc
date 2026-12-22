@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Cloudflare Workers deployment of the API (the same code also runs on Vercel through src/index.ts).
+  "name": "store-api",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  // node:crypto, node:async_hooks, Buffer, process.env (filled from the Worker's variables and secrets).
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  // Daily cleanup (was Vercel Cron), 03:00 UTC.
+  "triggers": { "crons": ["0 3 * * *"] },
+  // Non-secret settings. Secrets (DATABASE_URL, keys…) are added in the Cloudflare dashboard → Worker → Settings → Variables and Secrets.
+  "vars": { "NODE_ENV": "production" }
+}
